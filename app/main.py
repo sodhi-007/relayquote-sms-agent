@@ -10,7 +10,7 @@ from datetime import timedelta
 from typing import Optional
 
 import httpx
-from fastapi import Body, Depends, FastAPI, Form, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from twilio.twiml.messaging_response import MessagingResponse
@@ -91,27 +91,31 @@ def _resolve_twilio_webhook_url(request: Request, public_base_url: str) -> str:
     return str(request.url)
 
 
+async def _read_twilio_form(request: Request) -> dict[str, str]:
+    """Read all POSTed Twilio form fields so cryptographic signature validation covers every parameter."""
+    form = await request.form()
+    return {key: str(value) for key, value in form.items()}
+
+
 @app.post("/webhooks/twilio")
 def twilio_webhook(
     request: Request,
-    MessageSid: str = Form(...),
-    From: str = Form(...),
-    Body: str = Form(""),
-    TenantId: Optional[str] = Form(default=None),
+    form_params: dict[str, str] = Depends(_read_twilio_form),
     db: Session = Depends(get_db),
 ) -> Response:
     """FR-1.1 / FR-1.3: Production-shaped Twilio SMS webhook returning TwiML XML."""
     settings = get_settings()
 
+    message_sid = form_params.get("MessageSid", "").strip()
+    sender = form_params.get("From", "").strip()
+    body = form_params.get("Body", "")
+    tenant_id = form_params.get("TenantId")
+
+    if not message_sid or not sender:
+        raise HTTPException(status_code=422, detail="Missing required Twilio fields: MessageSid and From.")
+
     if settings.verify_twilio_signature:
         signature = request.headers.get("X-Twilio-Signature", "")
-        form_params: dict[str, str] = {
-            "MessageSid": MessageSid,
-            "From": From,
-            "Body": Body,
-        }
-        if TenantId is not None:
-            form_params["TenantId"] = TenantId
         validation_url = _resolve_twilio_webhook_url(request, settings.public_base_url)
         if not verify_twilio_signature(
             url=validation_url,
@@ -119,14 +123,22 @@ def twilio_webhook(
             signature=signature,
             auth_token=settings.twilio_auth_token,
         ):
+            logger.warning(
+                "Rejected Twilio webhook due to signature mismatch",
+                extra={
+                    "workflow_step": "INGEST",
+                    "llm_called": False,
+                    "event": "twilio_signature_invalid",
+                },
+            )
             raise HTTPException(status_code=403, detail="Invalid Twilio signature.")
 
     result = process_inbound_sms(
         db=db,
-        phone=From,
-        body=Body,
-        message_sid=MessageSid,
-        tenant_id=TenantId,
+        phone=sender,
+        body=body,
+        message_sid=message_sid,
+        tenant_id=tenant_id,
         bms_submitter=submit_to_mock_bms,
         settings=settings,
     )

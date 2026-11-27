@@ -133,7 +133,18 @@ def test_twilio_signature_verification_enforced(
     clear_settings_cache()
 
     rebuilt_url = f"{public_base}/webhooks/twilio"
-    form = {"MessageSid": f"SM{uuid.uuid4().hex[:16]}", "From": "+14165550102", "Body": "Hello"}
+    form = {
+        "AccountSid": "AC00000000000000000000000000000000",
+        "ApiVersion": "2010-04-01",
+        "Body": "I'd like an auto quote",
+        "From": "+14165550102",
+        "FromCountry": "CA",
+        "MessageSid": f"SM{uuid.uuid4().hex[:16]}",
+        "NumMedia": "0",
+        "NumSegments": "1",
+        "SmsStatus": "received",
+        "To": "+17372508034",
+    }
 
     # Missing/invalid signature must be rejected with 403
     bad = test_client.post(
