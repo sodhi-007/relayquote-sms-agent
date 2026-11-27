@@ -7,7 +7,6 @@ It collects and validates six required Ontario auto rating fields asynchronously
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
 - **Live Railway API:** https://api-production-7a272805.up.railway.app
 - **Health Endpoint:** `GET https://api-production-7a272805.up.railway.app/health`
-- **Agent Handover & Deep Architecture Guide:** [`HANDOVER.md`](./HANDOVER.md)
 - **Automated 20-Case Eval Scorecard:** [`evals/REPORT.md`](./evals/REPORT.md) (**20/20 — 100.0%**)
 
 ---
@@ -98,7 +97,6 @@ relayquote-sms-agent/
 ├── docs/
 │   ├── RelayQuote — Problem Statement & MVP Definition.pdf
 │   └── RelayQuote — Software Requirements Specification (SRS).pdf
-├── HANDOVER.md                # Complete technical & ops handover for engineers/AI agents
 ├── README.md                  # Project overview, setup, API, and deployment guide
 ├── Dockerfile                 # python:3.12-slim Railway-ready container
 ├── .dockerignore
