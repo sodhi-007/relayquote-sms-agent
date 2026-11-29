@@ -1,0 +1,146 @@
+[
+  {
+    "id": "rag_knowledge_assistant",
+    "name": "RAG Knowledge Assistant",
+    "summary": "Grounded Q&A assistant over internal SOPs, PDFs, Google Drive, Notion, or Confluence with citations.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "rag", "knowledge", "docs", "documents", "pdf", "pdfs", "notion", "drive",
+      "google drive", "confluence", "wiki", "sop", "search", "questions", "onboarding", "faq"
+    ],
+    "complexity": "medium",
+    "components": ["llm_fast", "postgres_pgvector", "webhook_integrations"]
+  },
+  {
+    "id": "sms_whatsapp_lead_intake",
+    "name": "SMS & WhatsApp Lead Intake Agent",
+    "summary": "24/7 conversational qualification, scheduling, and CRM sync over Twilio SMS and WhatsApp.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "sms", "whatsapp", "twilio", "lead", "leads", "intake", "qualification",
+      "booking", "follow-up", "followup", "texting", "messaging", "sales", "inbound"
+    ],
+    "complexity": "medium",
+    "components": ["llm_fast", "postgres_pgvector", "twilio_sms", "webhook_integrations"]
+  },
+  {
+    "id": "document_extraction_pipeline",
+    "name": "Automated Document & Invoice Extraction",
+    "summary": "OCR and structured Pydantic extraction from invoices, contracts, receipts, and forms into ERP or spreadsheets.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "ocr", "invoice", "invoices", "receipts", "contracts", "forms", "pdf", "pdfs",
+      "extraction", "data entry", "accounting", "erp", "sheets", "excel", "finance", "operations"
+    ],
+    "complexity": "medium",
+    "components": ["llm_fast", "llm_frontier", "ocr_api", "webhook_integrations"]
+  },
+  {
+    "id": "support_ticket_triage",
+    "name": "Customer Support Triage & Draft Replies",
+    "summary": "Auto-classifies inbound support tickets, routes urgent issues, and drafts policy-grounded responses.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "support", "tickets", "zendesk", "intercom", "freshdesk", "helpdesk", "customer service",
+      "triage", "routing", "replies", "email", "inbox", "sla"
+    ],
+    "complexity": "low",
+    "components": ["llm_fast", "postgres_pgvector", "webhook_integrations"]
+  },
+  {
+    "id": "crm_pipeline_automation",
+    "name": "CRM Enrichment & Follow-Up Automation",
+    "summary": "Summarizes client threads, updates HubSpot/Salesforce fields, and drafts personalized follow-ups.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "crm", "hubspot", "salesforce", "pipedrive", "sales", "pipeline", "follow-up",
+      "outreach", "enrichment", "deals", "contacts", "prospecting"
+    ],
+    "complexity": "low",
+    "components": ["llm_fast", "webhook_integrations"]
+  },
+  {
+    "id": "email_calendar_copilot",
+    "name": "Inbox Triage & Scheduling Copilot",
+    "summary": "Prioritizes Gmail/Outlook threads, drafts concise replies, and automates calendar booking workflows.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "gmail", "outlook", "email", "inbox", "calendar", "scheduling", "admin",
+      "solo", "founder", "executive", "personal", "productivity", "drafting"
+    ],
+    "complexity": "low",
+    "components": ["llm_fast", "webhook_integrations"]
+  },
+  {
+    "id": "meeting_notes_action_tracker",
+    "name": "Meeting Notes & Action-Item Sync",
+    "summary": "Turns call recordings and transcripts into structured summaries and synced Notion, Linear, or Jira tasks.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "meetings", "notes", "transcripts", "zoom", "teams", "slack", "notion",
+      "jira", "linear", "tasks", "action items", "summaries", "collaboration"
+    ],
+    "complexity": "low",
+    "components": ["llm_fast", "webhook_integrations"]
+  },
+  {
+    "id": "internal_devops_copilot",
+    "name": "Internal Engineering & DevOps Copilot",
+    "summary": "Triages alerts, searches runbooks and logs, and assists engineers across GitHub, Jira, and Slack.",
+    "audience": ["organization"],
+    "tags": [
+      "devops", "engineering", "github", "gitlab", "jira", "slack", "logs",
+      "incidents", "runbooks", "sre", "it", "kubernetes", "aws", "cloud", "alerts"
+    ],
+    "complexity": "high",
+    "components": ["llm_fast", "llm_frontier", "postgres_pgvector", "webhook_integrations"]
+  },
+  {
+    "id": "sales_proposal_generator",
+    "name": "Automated Proposal & RFP Drafting Engine",
+    "summary": "Assembles tailored client proposals and RFP answers from past winning decks, case studies, and pricing rules.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "proposal", "proposals", "rfp", "quotes", "quoting", "sales", "consulting",
+      "agency", "decks", "case studies", "drafting", "b2b"
+    ],
+    "complexity": "medium",
+    "components": ["llm_fast", "llm_frontier", "postgres_pgvector", "webhook_integrations"]
+  },
+  {
+    "id": "compliance_policy_qa",
+    "name": "Regulated Compliance & Policy Q&A Bot",
+    "summary": "Audit-logged, PII-redacted policy and regulatory Q&A with private hosting or Canadian data residency.",
+    "audience": ["organization"],
+    "tags": [
+      "compliance", "soc2", "pipeda", "hipaa", "pii", "legal", "policy", "audit",
+      "security", "canada", "residency", "private llm", "governance", "finance", "healthcare", "insurance"
+    ],
+    "complexity": "high",
+    "components": ["llm_frontier", "postgres_pgvector", "webhook_integrations"]
+  },
+  {
+    "id": "voice_ivr_intake_agent",
+    "name": "AI Voice Receptionist & Call Routing",
+    "summary": "Handles inbound phone inquiries with natural TTS, captures structured intake data, and routes urgent calls.",
+    "audience": ["organization"],
+    "tags": [
+      "voice", "phone", "calls", "receptionist", "ivr", "tts", "twilio",
+      "call center", "booking", "routing", "hotline"
+    ],
+    "complexity": "high",
+    "components": ["llm_fast", "twilio_sms", "tts_voice", "webhook_integrations"]
+  },
+  {
+    "id": "reporting_bi_analyst",
+    "name": "Natural-Language BI & Weekly KPI Digest",
+    "summary": "Converts plain-English questions into read-only SQL/metrics queries and posts automated Slack/email executive digests.",
+    "audience": ["individual", "organization"],
+    "tags": [
+      "reporting", "analytics", "bi", "kpi", "kpis", "sql", "dashboard",
+      "postgres", "snowflake", "metrics", "executive", "digest", "finance", "operations"
+    ],
+    "complexity": "medium",
+    "components": ["llm_fast", "llm_frontier", "postgres_pgvector", "webhook_integrations"]
+  }
+]

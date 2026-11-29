@@ -1,4 +1,4 @@
-"""Pydantic v2 contracts for LLM structured extraction, BMS submission, and FastAPI endpoints."""
+"""Pydantic v2 contracts for Angad AI Services intake, RAG analysis, pricing, web forms, and APIs."""
 
 from __future__ import annotations
 
@@ -6,67 +6,154 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+ClientType = Literal["individual", "organization"]
+ComplexityTier = Literal["low", "medium", "high"]
+VolumeBucket = Literal["low", "medium", "high", "enterprise"]
+HostingMode = Literal["cloud", "private_llm"]
 
-class ExtractedQuoteFields(BaseModel):
-    """Candidate fields extracted by the LLM before pure-Python underwriting validation."""
+
+class UseCaseRecord(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    name: str
+    summary: str
+    audience: list[ClientType] = Field(default_factory=lambda: ["individual", "organization"])
+    tags: list[str] = Field(default_factory=list)
+    complexity: ComplexityTier = "medium"
+    components: list[str] = Field(default_factory=list)
+
+
+class SizingParameters(BaseModel):
+    """Normalized sizing inputs consumed by the pure-Python pricing engine."""
 
     model_config = ConfigDict(extra="ignore")
 
-    postal_code: Optional[str] = Field(
-        default=None, description="Candidate Canadian/Ontario postal code (e.g., M5V 2T6)."
-    )
-    driver_age: Optional[int] = Field(
-        default=None, description="Candidate primary driver age as an integer."
-    )
-    licence_class: Optional[str] = Field(
-        default=None, description="Candidate Ontario licence class (G1, G2, or G)."
-    )
-    vehicle_year: Optional[int] = Field(
-        default=None, description="Candidate 4-digit vehicle model year."
-    )
-    vehicle_make_model: Optional[str] = Field(
-        default=None, description="Candidate vehicle make and model (e.g., Honda Civic)."
-    )
-    at_fault_claims_5yr: Optional[int] = Field(
-        default=None, description="Candidate number of at-fault claims in the last 5 years."
-    )
+    monthly_volume: int = Field(default=2000, ge=100, le=5_000_000)
+    volume_bucket: VolumeBucket = "low"
+    integrations_count: int = Field(default=2, ge=0, le=30)
+    hosting_mode: HostingMode = "cloud"
+    compliance_flags: list[str] = Field(default_factory=list)
+    timeline: str = "30 days"
+    budget_band: str = ""
+    kb_size: str = "small"
 
 
-class LLMExtractionResult(BaseModel):
-    """Strict structured output contract returned by OpenAI, Gemini, or MOCK_LLM."""
-
+class IndividualRequirementsInput(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    extracted_fields: ExtractedQuoteFields = Field(default_factory=ExtractedQuoteFields)
-    advice_requested: bool = Field(
-        default=False,
-        description="True if customer asks for coverage advice, limits, deductibles, or policy interpretation.",
-    )
-    human_requested: bool = Field(
-        default=False,
-        description="True if customer asks to speak with a human or licensed broker.",
-    )
-    frustrated: bool = Field(
-        default=False,
-        description="True if customer expresses clear frustration or anger.",
-    )
-    handoff_reason: Optional[str] = Field(default=None)
-    suggested_reply: Optional[str] = Field(default=None)
+    name: str = Field(min_length=1, max_length=120)
+    role: str = Field(min_length=1, max_length=120)
+    team_size: int = Field(default=1, ge=1, le=10)
+    bottlenecks: str = Field(min_length=2, max_length=2000)
+    daily_tools: list[str] = Field(default_factory=list)
+    other_tools: str = Field(default="", max_length=500)
+    goal_30_day: str = Field(min_length=2, max_length=1000)
+    monthly_volume: str = Field(default="1000", max_length=120)
+    timeline: str = Field(default="30 days", max_length=120)
+    budget_band: str = Field(default="$2k-$5k", max_length=120)
 
 
-class ValidatedQuotePayload(BaseModel):
-    """Strictly validated 6-field Ontario auto pre-quote payload submitted to the BMS."""
+class OrgRequirementsInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
 
-    postal_code: str = Field(min_length=6, max_length=7)
-    driver_age: int = Field(ge=16, le=100)
-    licence_class: Literal["G1", "G2", "G"]
-    vehicle_year: int = Field(ge=1985, le=2027)
-    vehicle_make_model: str = Field(min_length=2, max_length=60)
-    at_fault_claims_5yr: int = Field(ge=0, le=10)
+    company_name: str = Field(min_length=1, max_length=160)
+    industry: str = Field(min_length=1, max_length=120)
+    total_headcount: int = Field(default=25, ge=11, le=1_000_000)
+    expected_ai_users: int = Field(default=15, ge=11, le=1_000_000)
+    target_departments: list[str] = Field(default_factory=list)
+    workflow_notes: str = Field(min_length=2, max_length=2500)
+    existing_tech_stack: str = Field(min_length=2, max_length=1500)
+    compliance_needs: list[str] = Field(default_factory=list)
+    hosting_preference: HostingMode = "cloud"
+    monthly_volume: str = Field(default="15000", max_length=120)
+    kb_size: str = Field(default="medium", max_length=120)
+    kpis_timeline: str = Field(default="60 days", max_length=1000)
+
+
+class ClientClassificationResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    client_type: Optional[ClientType] = None
+    team_size: Optional[int] = None
+    human_requested: bool = False
+    frustrated: bool = False
+
+
+class RequirementsAnalysisResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    selected_use_case_ids: list[str] = Field(default_factory=list)
+    additional_use_case_ids: list[str] = Field(default_factory=list)
+    clarifying_questions: list[str] = Field(default_factory=list)
+    sizing: SizingParameters = Field(default_factory=SizingParameters)
+    summary: str = ""
+
+
+class ClarifyingPlanResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    clarifying_questions: list[str] = Field(default_factory=list)
+    focus_notes: str = ""
+
+
+class ClarificationTurnResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    monthly_volume: Optional[int] = None
+    integrations_count: Optional[int] = None
+    hosting_mode: Optional[HostingMode] = None
+    compliance_flags: list[str] = Field(default_factory=list)
+    timeline: Optional[str] = None
+    ready_to_quote: bool = False
+    next_question: Optional[str] = None
+    human_requested: bool = False
+    frustrated: bool = False
+
+
+class PricingLineItem(BaseModel):
+    category: str
+    item: str
+    detail: str
+    amount_usd: int
+
+
+class QuoteCalculation(BaseModel):
+    currency: str = "USD"
+    client_type: ClientType
+    selected_use_cases: list[UseCaseRecord]
+    additional_use_cases: list[UseCaseRecord]
+    sizing_params: SizingParameters
+    tech_stack_breakdown: list[PricingLineItem]
+    service_fee_breakdown: list[PricingLineItem]
+    monthly_tech_low_usd: int
+    monthly_tech_high_usd: int
+    monthly_tech_est_usd: int
+    onetime_build_usd: int
+    monthly_retainer_usd: int
+
+
+class QuoteDetailResponse(BaseModel):
+    quote_ref: str
+    token: str
+    client_type: ClientType
+    currency: str = "USD"
+    selected_use_cases: list[dict[str, Any]]
+    additional_use_cases: list[dict[str, Any]]
+    additional_use_cases_heading: str
+    sizing_params: dict[str, Any]
+    tech_stack_breakdown: list[dict[str, Any]]
+    service_fee_breakdown: list[dict[str, Any]]
+    monthly_tech_low_usd: int
+    monthly_tech_high_usd: int
+    monthly_tech_est_usd: int
+    onetime_build_usd: int
+    monthly_retainer_usd: int
+    created_at: str
 
 
 class SimulateRequest(BaseModel):
-    phone: str = Field(min_length=3, max_length=32)
+    phone: str = Field(min_length=3, max_length=40)
     body: str
     message_sid: Optional[str] = Field(default=None, max_length=128)
     tenant_id: Optional[str] = Field(default=None, max_length=128)
@@ -78,11 +165,15 @@ class SimulateResponse(BaseModel):
     reply: str
     workflow_step: str
     consent_status: str
-    collected_fields: dict[str, Any]
-    missing_fields: list[str]
-    handed_off: bool
+    client_type: Optional[str] = None
+    form_token: Optional[str] = None
+    form_url: Optional[str] = None
+    quote_token: Optional[str] = None
+    quote_url: Optional[str] = None
+    quote_ref: Optional[str] = None
+    collected_fields: dict[str, Any] = Field(default_factory=dict)
+    handed_off: bool = False
     handoff_reason: Optional[str] = None
-    bms_quote_id: Optional[str] = None
     deduplicated: bool = False
     llm_called: bool = False
 
@@ -96,23 +187,10 @@ class FollowupItem(BaseModel):
     conversation_id: str
     tenant_id: str
     phone_masked: str
-    missing_fields: list[str]
+    workflow_step: str
     nudge_text: str
 
 
 class FollowupResponse(BaseModel):
     count: int
     nudges: list[FollowupItem]
-
-
-class MockBMSQuoteRequest(BaseModel):
-    conversation_id: str
-    tenant_id: str
-    fields: ValidatedQuotePayload
-
-
-class MockBMSQuoteResponse(BaseModel):
-    bms_quote_id: str
-    idempotency_key: str
-    status: str
-    deduplicated: bool

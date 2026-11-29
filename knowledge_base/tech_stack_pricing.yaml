@@ -1,0 +1,75 @@
+# Deterministic unit pricing and Angad AI Services fee tables (all amounts in USD)
+currency: USD
+
+llm_apis:
+  # Fast tier (e.g., gpt-4o-mini / gemini-2.5-flash)
+  fast_per_1m_input_usd: 0.15
+  fast_per_1m_output_usd: 0.60
+  # Frontier tier (e.g., gpt-4.1 / gemini-2.5-pro)
+  frontier_per_1m_input_usd: 2.50
+  frontier_per_1m_output_usd: 10.00
+  avg_input_tokens_per_req: 1200
+  avg_output_tokens_per_req: 350
+  # Fraction of requests routed to frontier models based on highest complexity tier
+  frontier_share_by_complexity:
+    low: 0.10
+    medium: 0.25
+    high: 0.50
+
+volume_buckets:
+  low:
+    default_monthly_requests: 1000
+    hosting_tier: starter
+  medium:
+    default_monthly_requests: 10000
+    hosting_tier: growth
+  high:
+    default_monthly_requests: 50000
+    hosting_tier: growth
+  enterprise:
+    default_monthly_requests: 150000
+    hosting_tier: enterprise
+
+hosting_tiers:
+  starter:
+    app_hosting_monthly_usd: 20
+    postgres_pgvector_monthly_usd: 15
+  growth:
+    app_hosting_monthly_usd: 60
+    postgres_pgvector_monthly_usd: 50
+  enterprise:
+    app_hosting_monthly_usd: 180
+    postgres_pgvector_monthly_usd: 150
+
+twilio:
+  sms_segment_usd: 0.0079
+  segments_per_conversation_turn: 2
+  phone_number_monthly_usd: 2
+  a2p_10dlc_monthly_usd: 15
+
+third_party_apis:
+  ocr_per_1k_pages_usd: 1.50
+  tts_per_1k_mins_usd: 15.00
+  webhook_automation_monthly_usd: 25
+
+private_llm_hosting_monthly_usd: 650
+
+range_variance_pct: 0.15
+
+service_fees:
+  base_architecture_usd:
+    individual: 1500
+    organization: 4500
+  per_use_case_build_usd:
+    low: 1200
+    medium: 2500
+    high: 4500
+  integration_addon_per_system_usd: 400
+  compliance_addons_usd:
+    standard: 0
+    canada_residency: 800
+    pii_soc2: 1800
+    private_llm: 2500
+  monthly_retainer_usd:
+    individual: 350
+    organization: 1250

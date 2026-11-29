@@ -1,4 +1,4 @@
-"""Station 1: Ingest & Compliance Gate (Twilio signature, MessageSid dedup, CASL STOP/START)."""
+"""Station 1: Ingest & Compliance Gate (Twilio signature, MessageSid dedup, CASL STOP/START, Proactive SMS)."""
 
 from __future__ import annotations
 
@@ -10,21 +10,29 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from twilio.request_validator import RequestValidator
+from twilio.rest import Client as TwilioRestClient
 
 from app.config import Settings, get_settings
 from app.db import Conversation, Handoff, Message, utcnow
-from app.engine import BMSSubmitter, build_missing_fields_prompt, process_conversation_turn
+from app.engine import (
+    build_form_url,
+    build_opt_in_resume_reply,
+    build_quote_url,
+    process_conversation_turn,
+)
 from app.llm_client import LLMClient
 from app.rules import (
-    compute_missing_fields,
+    decrypt_phone,
+    encrypt_phone,
     format_sms,
+    format_sms_auto,
     get_logger,
     hash_phone,
     mask_phone,
 )
 from app.schemas import SimulateResponse
 
-logger = get_logger("relayquote.ingest")
+logger = get_logger("angad_ai.ingest")
 
 CASL_OPT_OUT_KEYWORDS: frozenset[str] = frozenset(
     {"STOP", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"}
@@ -49,6 +57,78 @@ def verify_twilio_signature(
     return bool(validator.validate(url, params, signature))
 
 
+def send_proactive_sms(
+    db: Session,
+    conversation: Conversation,
+    body: str,
+    *,
+    settings: Optional[Settings] = None,
+) -> bool:
+    """Optionally trigger an outbound Twilio REST SMS after web form submission (never logs raw phone)."""
+    cfg = settings or get_settings()
+    if conversation.consent_status != "OPTED_IN":
+        return False
+    if not cfg.proactive_sms_enabled or not conversation.phone_encrypted:
+        return False
+
+    to_number = decrypt_phone(conversation.phone_encrypted, cfg)
+    if not to_number:
+        return False
+
+    from_number = cfg.twilio_from_number.strip()
+    if to_number.startswith("whatsapp:") and not from_number.startswith("whatsapp:"):
+        from_number = f"whatsapp:{from_number}"
+
+    safe_body = format_sms_auto(body)
+    try:
+        twilio_client = TwilioRestClient(cfg.twilio_account_sid, cfg.twilio_auth_token)
+        sent = twilio_client.messages.create(to=to_number, from_=from_number, body=safe_body)
+        msg_sid = getattr(sent, "sid", None) or f"OUT-{uuid.uuid4().hex}"
+    except Exception:
+        logger.warning(
+            "Proactive Twilio REST SMS failed; falling back to DONE instruction",
+            extra={
+                "conversation_id": str(conversation.id),
+                "tenant_id": conversation.tenant_id,
+                "workflow_step": conversation.workflow_step,
+                "llm_called": False,
+                "event": "proactive_sms_failed",
+            },
+        )
+        return False
+
+    db.add(
+        Message(
+            tenant_id=conversation.tenant_id,
+            conversation_id=conversation.id,
+            message_sid=str(msg_sid),
+            direction="OUTBOUND",
+            body=safe_body,
+            llm_called=True,
+        )
+    )
+    merged = dict(conversation.collected_fields or {})
+    merged["pending_sms_delivered"] = True
+    conversation.collected_fields = merged
+    from sqlalchemy.orm.attributes import flag_modified
+
+    flag_modified(conversation, "collected_fields")
+    conversation.updated_at = utcnow()
+    db.commit()
+
+    logger.info(
+        "Dispatched proactive outbound Twilio REST SMS",
+        extra={
+            "conversation_id": str(conversation.id),
+            "tenant_id": conversation.tenant_id,
+            "workflow_step": conversation.workflow_step,
+            "llm_called": False,
+            "event": "proactive_sms_sent",
+        },
+    )
+    return True
+
+
 def _latest_handoff_reason(db: Session, conversation_id: uuid.UUID) -> Optional[str]:
     row = db.scalar(
         select(Handoff)
@@ -64,6 +144,7 @@ def _get_or_create_conversation(
     tenant_id: str,
     phone_hash: str,
     phone_masked: str,
+    phone_encrypted: str,
 ) -> Conversation:
     conv = db.scalar(
         select(Conversation).where(
@@ -72,14 +153,18 @@ def _get_or_create_conversation(
         )
     )
     if conv is not None:
+        if not conv.phone_encrypted and phone_encrypted:
+            conv.phone_encrypted = phone_encrypted
+            db.commit()
         return conv
 
     conv = Conversation(
         tenant_id=tenant_id,
         phone_hash=phone_hash,
         phone_masked=phone_masked,
+        phone_encrypted=phone_encrypted,
         consent_status="OPTED_IN",
-        workflow_step="COLLECTING",
+        workflow_step="INITIAL_CONTACT",
         collected_fields={},
     )
     db.add(conv)
@@ -107,23 +192,36 @@ def _build_response(
     deduplicated: bool,
     llm_called: bool,
     handoff_reason: Optional[str] = None,
+    settings: Optional[Settings] = None,
 ) -> SimulateResponse:
+    cfg = settings or get_settings()
     collected = dict(conversation.collected_fields or {})
-    missing = compute_missing_fields(collected)
     handed_off = conversation.workflow_step == "HANDED_OFF"
     if handed_off and handoff_reason is None:
         handoff_reason = _latest_handoff_reason(db, conversation.id)
+
+    form_url = (
+        build_form_url(conversation.client_type or "individual", conversation.form_token, cfg)
+        if conversation.form_token
+        else None
+    )
+    quote_url = build_quote_url(conversation.quote_token, cfg) if conversation.quote_token else None
+
     return SimulateResponse(
         conversation_id=str(conversation.id),
         tenant_id=conversation.tenant_id,
         reply=reply,
         workflow_step=conversation.workflow_step,
         consent_status=conversation.consent_status,
+        client_type=conversation.client_type,
+        form_token=conversation.form_token,
+        form_url=form_url,
+        quote_token=conversation.quote_token,
+        quote_url=quote_url,
+        quote_ref=collected.get("quote_ref"),
         collected_fields=collected,
-        missing_fields=missing,
         handed_off=handed_off,
         handoff_reason=handoff_reason,
-        bms_quote_id=conversation.bms_quote_id,
         deduplicated=deduplicated,
         llm_called=llm_called,
     )
@@ -135,7 +233,6 @@ def process_inbound_sms(
     phone: str,
     body: str,
     message_sid: str,
-    bms_submitter: BMSSubmitter,
     tenant_id: Optional[str] = None,
     settings: Optional[Settings] = None,
     llm_client: Optional[LLMClient] = None,
@@ -146,7 +243,7 @@ def process_inbound_sms(
     resolved_tenant = (tenant_id or cfg.default_tenant_id).strip() or cfg.default_tenant_id
     sid = message_sid.strip()
 
-    # FR-1.3: Deterministic MessageSid deduplication BEFORE any state mutation
+    # Deterministic MessageSid deduplication BEFORE any state mutation
     existing_msg = db.scalar(select(Message).where(Message.message_sid == sid))
     if existing_msg is not None:
         conv = db.get(Conversation, existing_msg.conversation_id)
@@ -170,13 +267,14 @@ def process_inbound_sms(
             reply="",
             deduplicated=True,
             llm_called=False,
+            settings=cfg,
         )
 
     p_hash = hash_phone(phone, cfg.phone_hash_salt)
     p_masked = mask_phone(phone)
-    conversation = _get_or_create_conversation(db, resolved_tenant, p_hash, p_masked)
+    p_encrypted = encrypt_phone(phone, cfg)
+    conversation = _get_or_create_conversation(db, resolved_tenant, p_hash, p_masked, p_encrypted)
 
-    # Persist inbound message guarded by UNIQUE(message_sid)
     inbound_msg = Message(
         tenant_id=conversation.tenant_id,
         conversation_id=conversation.id,
@@ -210,9 +308,10 @@ def process_inbound_sms(
             reply="",
             deduplicated=True,
             llm_called=False,
+            settings=cfg,
         )
 
-    # FR-2.1 / FR-2.2: Deterministic CASL STOP / START gate BEFORE any LLM invocation
+    # Deterministic CASL STOP / START gate BEFORE any LLM invocation
     normalized_cmd = body.strip().upper()
 
     if normalized_cmd in CASL_OPT_OUT_KEYWORDS:
@@ -250,6 +349,7 @@ def process_inbound_sms(
             reply=reply,
             deduplicated=False,
             llm_called=False,
+            settings=cfg,
         )
 
     if conversation.consent_status == "OPTED_OUT":
@@ -257,17 +357,7 @@ def process_inbound_sms(
             conversation.consent_status = "OPTED_IN"
             conversation.consent_updated_at = utcnow()
             conversation.updated_at = utcnow()
-            if conversation.workflow_step == "QUOTED":
-                reply = format_sms(
-                    f"Welcome back! Your pre-quote ({conversation.bms_quote_id}) is on file and a licensed broker will follow up."
-                )
-            elif conversation.workflow_step == "HANDED_OFF":
-                reply = format_sms(
-                    "Welcome back! Your file is with a licensed Ontario broker who will follow up shortly."
-                )
-            else:
-                missing = compute_missing_fields(conversation.collected_fields or {})
-                reply = build_missing_fields_prompt(missing, ack_prefix="Welcome back! You're opted in.")
+            reply = build_opt_in_resume_reply(conversation, cfg)
             db.add(
                 Message(
                     tenant_id=conversation.tenant_id,
@@ -298,9 +388,10 @@ def process_inbound_sms(
                 reply=reply,
                 deduplicated=False,
                 llm_called=False,
+                settings=cfg,
             )
 
-        # Opted-out customer sent non-START message: 0 LLM calls, no quoting follow-up
+        # Opted-out customer sent non-START message: 0 LLM calls, silent response
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
         logger.info(
             "Suppressed message from OPTED_OUT customer with zero LLM calls",
@@ -320,20 +411,20 @@ def process_inbound_sms(
             reply="",
             deduplicated=False,
             llm_called=False,
+            settings=cfg,
         )
 
-    # Station 3 -> 4 -> 5: Run state-machine orchestrator
+    # State-machine turn execution
     turn_result = process_conversation_turn(
         db=db,
         conversation=conversation,
         inbound_text=body,
-        bms_submitter=bms_submitter,
+        settings=cfg,
         llm_client=llm_client,
     )
 
-    # Update llm_called audit flag on inbound message & persist sanitized outbound reply
     inbound_msg.llm_called = turn_result.llm_called
-    safe_reply = format_sms(turn_result.reply, max_len=160) if turn_result.reply else ""
+    safe_reply = format_sms_auto(turn_result.reply) if turn_result.reply else ""
     if safe_reply:
         db.add(
             Message(
@@ -356,6 +447,7 @@ def process_inbound_sms(
             "tenant_id": conversation.tenant_id,
             "workflow_step": conversation.workflow_step,
             "consent_status": conversation.consent_status,
+            "client_type": conversation.client_type,
             "latency_ms": latency_ms,
             "llm_called": turn_result.llm_called,
             "handoff_reason": turn_result.handoff_reason,
@@ -370,4 +462,5 @@ def process_inbound_sms(
         deduplicated=False,
         llm_called=turn_result.llm_called,
         handoff_reason=turn_result.handoff_reason,
+        settings=cfg,
     )

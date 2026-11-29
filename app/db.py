@@ -1,4 +1,4 @@
-"""Station 2: Durable PostgreSQL 16 State Layer (SQLAlchemy 2.0, multi-tenant)."""
+"""Durable PostgreSQL 16 / SQLite State Layer (SQLAlchemy 2.0, multi-tenant)."""
 
 from __future__ import annotations
 
@@ -13,11 +13,14 @@ from sqlalchemy import (
     DateTime,
     Engine,
     ForeignKey,
+    Integer,
     String,
     Text,
     UniqueConstraint,
     Uuid,
     create_engine,
+    inspect,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import (
@@ -31,7 +34,7 @@ from sqlalchemy.orm import (
 
 from app.config import get_settings, normalize_database_url
 
-DEFAULT_TENANT_ID = "demo-ontario-brokerage"
+DEFAULT_TENANT_ID = "angad-ai-services"
 
 
 def utcnow() -> datetime:
@@ -63,15 +66,24 @@ class Conversation(Base):
     )
     phone_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     phone_masked: Mapped[str] = mapped_column(String(32), nullable=False, default="***")
+    phone_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     consent_status: Mapped[str] = mapped_column(String(32), nullable=False, default="OPTED_IN")
     consent_updated_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    workflow_step: Mapped[str] = mapped_column(String(32), nullable=False, default="COLLECTING")
+    workflow_step: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="INITIAL_CONTACT"
+    )
+    client_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    form_token: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, unique=True, index=True
+    )
+    quote_token: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, unique=True, index=True
+    )
     collected_fields: Mapped[dict[str, Any]] = mapped_column(
         JSONBType, nullable=False, default=dict
     )
-    bms_quote_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
@@ -89,10 +101,15 @@ class Conversation(Base):
         cascade="all, delete-orphan",
         order_by="Handoff.created_at",
     )
-    bms_submissions: Mapped[list["BMSSubmission"]] = relationship(
+    requirements_submissions: Mapped[list["RequirementsSubmission"]] = relationship(
         back_populates="conversation",
         cascade="all, delete-orphan",
-        order_by="BMSSubmission.created_at",
+        order_by="RequirementsSubmission.submitted_at",
+    )
+    quotes: Mapped[list["Quote"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="Quote.created_at",
     )
 
 
@@ -142,15 +159,12 @@ class Handoff(Base):
     conversation: Mapped[Conversation] = relationship(back_populates="handoffs")
 
 
-class BMSSubmission(Base):
-    __tablename__ = "bms_submissions"
+class RequirementsSubmission(Base):
+    __tablename__ = "requirements_submissions"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id: Mapped[str] = mapped_column(
         String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
-    )
-    idempotency_key: Mapped[str] = mapped_column(
-        String(128), nullable=False, unique=True, index=True
     )
     conversation_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -158,13 +172,59 @@ class BMSSubmission(Base):
         nullable=False,
         index=True,
     )
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
-    bms_quote_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    client_type: Mapped[str] = mapped_column(String(32), nullable=False)  # individual | organization
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    rag_matches: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
+    analysis: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    submitted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    conversation: Mapped[Conversation] = relationship(back_populates="requirements_submissions")
+
+
+class Quote(Base):
+    __tablename__ = "quotes"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    quote_ref: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, index=True)
+    client_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    selected_use_cases: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
+    additional_use_cases: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
+    sizing_params: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    tech_stack_breakdown: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
+    service_fee_breakdown: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
+    monthly_tech_low_usd: Mapped[int] = mapped_column(Integer, nullable=False)
+    monthly_tech_high_usd: Mapped[int] = mapped_column(Integer, nullable=False)
+    monthly_tech_est_usd: Mapped[int] = mapped_column(Integer, nullable=False)
+    onetime_build_usd: Mapped[int] = mapped_column(Integer, nullable=False)
+    monthly_retainer_usd: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
-    conversation: Mapped[Conversation] = relationship(back_populates="bms_submissions")
+    conversation: Mapped[Conversation] = relationship(back_populates="quotes")
 
 
 _engine: Optional[Engine] = None
@@ -207,8 +267,28 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+def _ensure_conversation_columns(engine: Engine) -> None:
+    """Idempotently add new nullable columns to an existing conversations table (e.g. live Railway Postgres)."""
+    inspector = inspect(engine)
+    if not inspector.has_table("conversations"):
+        return
+    existing = {col["name"] for col in inspector.get_columns("conversations")}
+    additions = [
+        ("phone_encrypted", "TEXT"),
+        ("client_type", "VARCHAR(32)"),
+        ("form_token", "VARCHAR(64)"),
+        ("quote_token", "VARCHAR(64)"),
+    ]
+    with engine.begin() as conn:
+        for col_name, col_type in additions:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_type}"))
+
+
 def init_db() -> None:
-    Base.metadata.create_all(bind=get_engine())
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+    _ensure_conversation_columns(engine)
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -7,6 +7,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md ./
 COPY app ./app
+COPY knowledge_base ./knowledge_base
 
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir .
