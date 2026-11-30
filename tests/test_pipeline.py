@@ -92,6 +92,11 @@ def test_health_endpoint_and_database_url_normalization(test_client: TestClient)
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "db": "connected"}
 
+    home = test_client.get("/")
+    assert home.status_code == 200
+    assert "Angad AI Services" in home.text
+    assert test_client.get("/chat").status_code == 200
+
     assert (
         normalize_database_url("postgres://user:pass@host:5432/db")
         == "postgresql+psycopg://user:pass@host:5432/db"

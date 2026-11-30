@@ -20,6 +20,238 @@ from app.schemas import IndividualRequirementsInput, OrgRequirementsInput, Quote
 logger = get_logger("angad_ai.web")
 router = APIRouter(tags=["web-forms"])
 
+_CHAT_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Angad AI Services — Live Intake &amp; Quoting Agent</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a; color: #0f172a; display: flex; justify-content: center; min-height: 100vh;
+    }
+    .shell {
+      width: 100%; max-width: 720px; height: 100vh; display: flex; flex-direction: column;
+      background: #f8fafc; box-shadow: 0 20px 60px rgba(0,0,0,0.35);
+    }
+    header {
+      background: #0f172a; color: #f8fafc; padding: 14px 18px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    header h1 { font-size: 1.05rem; margin: 0; }
+    header .sub { font-size: 0.78rem; color: #94a3b8; margin-top: 2px; }
+    .hdr-right { display: flex; align-items: center; gap: 8px; }
+    .badge {
+      background: #1e293b; color: #38bdf8; border: 1px solid #334155;
+      padding: 4px 10px; border-radius: 999px; font-size: 0.74rem; font-weight: 600;
+    }
+    .reset-btn {
+      background: #334155; color: #f8fafc; border: 0; border-radius: 8px;
+      padding: 6px 10px; font-size: 0.76rem; font-weight: 600; cursor: pointer;
+    }
+    .reset-btn:hover { background: #475569; }
+    #messages {
+      flex: 1; overflow-y: auto; padding: 18px 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .msg {
+      max-width: 82%; padding: 10px 14px; border-radius: 16px; font-size: 0.94rem;
+      line-height: 1.45; word-wrap: break-word; white-space: pre-wrap;
+    }
+    .msg.user {
+      align-self: flex-end; background: #2563eb; color: #fff; border-bottom-right-radius: 4px;
+    }
+    .msg.agent {
+      align-self: flex-start; background: #fff; color: #0f172a;
+      border: 1px solid #e2e8f0; border-bottom-left-radius: 4px;
+    }
+    .msg.sys {
+      align-self: center; background: #e2e8f0; color: #475569; font-size: 0.78rem;
+      padding: 5px 12px; border-radius: 999px;
+    }
+    .msg a { color: #1d4ed8; font-weight: 600; text-decoration: underline; }
+    .meta { font-size: 0.7rem; color: #64748b; margin-top: 4px; }
+    .chips {
+      display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px;
+      background: #f1f5f9; border-top: 1px solid #e2e8f0;
+    }
+    .chip {
+      background: #fff; border: 1px solid #cbd5e1; color: #1e293b; border-radius: 999px;
+      padding: 5px 11px; font-size: 0.78rem; cursor: pointer;
+    }
+    .chip:hover { background: #e2e8f0; }
+    form.composer {
+      display: flex; gap: 8px; padding: 12px 14px; background: #fff; border-top: 1px solid #e2e8f0;
+    }
+    form.composer input {
+      flex: 1; padding: 11px 14px; border: 1px solid #cbd5e1; border-radius: 999px;
+      font-size: 0.95rem; outline: none;
+    }
+    form.composer input:focus { border-color: #2563eb; }
+    form.composer button {
+      background: #2563eb; color: #fff; border: 0; border-radius: 999px;
+      padding: 0 20px; font-weight: 600; font-size: 0.92rem; cursor: pointer;
+    }
+    form.composer button:disabled { opacity: 0.5; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div>
+        <h1>Angad AI Services</h1>
+        <div class="sub">Live AI Enablement Intake, RAG Discovery &amp; Deterministic Quoting</div>
+      </div>
+      <div class="hdr-right">
+        <span id="stepBadge" class="badge">INITIAL_CONTACT</span>
+        <button id="resetBtn" class="reset-btn" type="button">New Chat</button>
+      </div>
+    </header>
+
+    <div id="messages"></div>
+
+    <div id="chips" class="chips"></div>
+
+    <form id="composer" class="composer" autocomplete="off">
+      <input id="msgInput" type="text" placeholder="Type a message (start with Hello)..." required/>
+      <button id="sendBtn" type="submit">Send</button>
+    </form>
+  </div>
+
+  <script>
+    const messagesEl = document.getElementById("messages");
+    const chipsEl = document.getElementById("chips");
+    const stepBadge = document.getElementById("stepBadge");
+    const formEl = document.getElementById("composer");
+    const inputEl = document.getElementById("msgInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const resetBtn = document.getElementById("resetBtn");
+
+    function newPhone() {
+      const rand = Math.floor(1000000 + Math.random() * 8999999);
+      return "+1416" + rand;
+    }
+
+    let phone = localStorage.getItem("angad_ai_chat_phone");
+    if (!phone) {
+      phone = newPhone();
+      localStorage.setItem("angad_ai_chat_phone", phone);
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function linkify(text) {
+      const safe = escapeHtml(text);
+      return safe.replace(/(https?:\/\/[^\s<]+)/g, (url) => {
+        const clean = url.replace(/[.,!?)]+$/, "");
+        const trail = url.slice(clean.length);
+        return `<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${trail}`;
+      });
+    }
+
+    function appendBubble(role, text, metaText) {
+      const div = document.createElement("div");
+      div.className = "msg " + role;
+      div.innerHTML = role === "agent" ? linkify(text) : escapeHtml(text);
+      if (metaText) {
+        const m = document.createElement("div");
+        m.className = "meta";
+        m.textContent = metaText;
+        div.appendChild(m);
+      }
+      messagesEl.appendChild(div);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function renderChips(step) {
+      const presets = {
+        INITIAL_CONTACT: ["Hello"],
+        CLASSIFYING: ["Individual, 3 users", "Organization, 50 users", "Speak with Angad"],
+        AWAITING_REQ_FORM: ["DONE", "Remind me of the form link"],
+        USE_CASE_SELECTION: ["1, 2", "ALL", "Speak with Angad"],
+        CLARIFYING: ["3000 messages/mo, 2 integrations, cloud hosting, 30 days", "25000/mo, 4 integrations, private LLM + Canada residency, 60 days"],
+        QUOTED: ["Speak with Angad", "STOP"],
+        HANDED_OFF: ["STOP", "START"],
+      };
+      const list = presets[step] || ["Hello", "DONE", "STOP"];
+      chipsEl.innerHTML = "";
+      list.forEach((label) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.textContent = label;
+        btn.onclick = () => sendMessage(label);
+        chipsEl.appendChild(btn);
+      });
+    }
+
+    async function sendMessage(text) {
+      const trimmed = (text || "").trim();
+      if (!trimmed) return;
+      appendBubble("user", trimmed);
+      inputEl.value = "";
+      sendBtn.disabled = true;
+      try {
+        const resp = await fetch("/dev/simulate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone, body: trimmed }),
+        });
+        if (!resp.ok) {
+          appendBubble("sys", "Error " + resp.status + ": " + (await resp.text()));
+          return;
+        }
+        const data = await resp.json();
+        stepBadge.textContent = data.workflow_step + (data.client_type ? " · " + data.client_type : "");
+        renderChips(data.workflow_step);
+
+        if (data.reply) {
+          const meta = `${data.workflow_step} · ${data.consent_status} · llm=${data.llm_called}`;
+          appendBubble("agent", data.reply, meta);
+        } else {
+          appendBubble("sys", "(No reply sent — conversation is " + data.consent_status + ")");
+        }
+      } catch (err) {
+        appendBubble("sys", "Network error: " + err.message);
+      } finally {
+        sendBtn.disabled = false;
+        inputEl.focus();
+      }
+    }
+
+    formEl.addEventListener("submit", (e) => {
+      e.preventDefault();
+      sendMessage(inputEl.value);
+    });
+
+    resetBtn.addEventListener("click", () => {
+      phone = newPhone();
+      localStorage.setItem("angad_ai_chat_phone", phone);
+      messagesEl.innerHTML = "";
+      stepBadge.textContent = "INITIAL_CONTACT";
+      appendBubble("sys", "Started a fresh chat session. Send 'Hello' to begin.");
+      renderChips("INITIAL_CONTACT");
+      inputEl.focus();
+    });
+
+    appendBubble("sys", "Connected to live Angad AI Services backend. Type 'Hello' or click a quick reply below.");
+    renderChips("INITIAL_CONTACT");
+  </script>
+</body>
+</html>
+"""
+
+
+@router.get("/", response_class=HTMLResponse)
+@router.get("/chat", response_class=HTMLResponse)
+def live_chat_ui() -> HTMLResponse:
+    """Real-time mobile & desktop Web Chat UI backed by the exact same SMS intake pipeline."""
+    return HTMLResponse(content=_CHAT_HTML)
+
 _BASE_STYLE = """
 <style>
   :root { color-scheme: light; }
