@@ -223,6 +223,25 @@ def test_simulator_closed_when_demo_chat_disabled(
     monkeypatch.setenv("DEV_API_KEY", "dev-secret")
     clear_settings_cache()
     assert test_client.post("/dev/simulate", json=body, headers={"X-Api-Key": "dev-secret"}).status_code == 200
+    history = {"phone": body["phone"]}
+    monkeypatch.delenv("DEV_API_KEY")
+    clear_settings_cache()
+    assert test_client.post("/dev/chat-history", json=history).status_code == 401
+    monkeypatch.setenv("DEV_API_KEY", "dev-secret")
+    clear_settings_cache()
+    ok = test_client.post("/dev/chat-history", json=history, headers={"X-Api-Key": "dev-secret"})
+    assert ok.status_code == 200 and [i["text"] for i in ok.json()["items"]][0] == "Hello"
+
+
+def test_chat_history_never_reads_a_real_conversation(test_client: TestClient) -> None:  # noqa: F811
+    from app.db import get_session_factory
+    from app.ingest import process_inbound_sms
+
+    real_phone = "+14165550790"
+    with get_session_factory()() as db:
+        process_inbound_sms(db=db, phone=real_phone, body="Hello", message_sid="SMreal-history-1")
+    empty = test_client.post("/dev/chat-history", json={"phone": real_phone}).json()
+    assert empty == {"workflow_step": "INITIAL_CONTACT", "consent_status": "OPTED_IN", "items": []}
 
 
 def test_worker_thread_starts_and_stops_with_app(

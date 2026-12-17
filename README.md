@@ -129,7 +129,7 @@ relayquote-sms-agent/
 
 ### Try the conversation on your phone
 
-Open the [live web chat](https://api-production-7a272805.up.railway.app/chat) and send `Hello`. Open the form link and submit it, or tap **Send sample business details** to type them in chat instead. Either way the agent confirms your proposal is on its way, or lists the fields it still needs. A few seconds later, send `DONE` to get the proposal link (the web chat doesn't push messages; WhatsApp and SMS do). On WhatsApp you can also send the filled-in template file back.
+Open the [live web chat](https://api-production-7a272805.up.railway.app/chat) and send `Hello`. Open the form link and submit it, or tap **Send sample business details** to type them in chat instead. Either way the agent confirms your proposal is on its way, or lists the fields it still needs. A few seconds later the proposal link appears in the chat by itself (the page checks every 5 seconds while the proposal is being prepared, and reloading keeps the conversation). On WhatsApp you can also send the filled-in template file back.
 
 The live deployment runs the version before Phase 1 until it is redeployed.
 
@@ -189,7 +189,7 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` | Meta Cloud API credentials for sending WhatsApp replies via `graph.facebook.com/{WHATSAPP_GRAPH_API_VERSION}`. |
 | `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_APP_SECRET` | Webhook verification handshake and `X-Hub-Signature-256` validation. All four Meta values are required, or `/webhooks/whatsapp` returns `503`. |
 | `WHATSAPP_DISPLAY_NUMBER` | Optional E.164 test number; adds a WhatsApp button to `/chat`. |
-| `TWILIO_ACCOUNT_SID` | Enables automatic post-form replies with the auth token and signature verification. The signed inbound `To` supplies the SMS or WhatsApp sender. Web chat users can send `DONE` in their browser. |
+| `TWILIO_ACCOUNT_SID` | Enables automatic post-form replies with the auth token and signature verification. The signed inbound `To` supplies the SMS or WhatsApp sender. The web chat shows new messages and the proposal by itself, through `POST /dev/chat-history`. |
 | `PHONE_HASH_SALT` / `PHONE_ENCRYPTION_KEY` | PIPEDA hashing salt and Fernet key for encrypted phone storage (never logged). |
 | `JOBS_API_KEY` | Required as `X-Api-Key` on `/jobs/*` when set. Set it in production. |
 | `DEMO_CHAT_ENABLED` / `DEV_API_KEY` | `/dev/simulate` is open while the demo chat is enabled (default). Set `DEMO_CHAT_ENABLED=false` to require `DEV_API_KEY`. |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -255,6 +256,23 @@ class SimulateRequest(BaseModel):
     body: str
     message_sid: Optional[str] = Field(default=None, max_length=128)
     tenant_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class ChatHistoryRequest(BaseModel):
+    phone: str = Field(min_length=3, max_length=40)
+    tenant_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class ChatHistoryItem(BaseModel):
+    role: Literal["user", "agent", "proposal"]
+    text: str
+    at: datetime
+
+
+class ChatHistoryResponse(BaseModel):
+    workflow_step: str
+    consent_status: str
+    items: list[ChatHistoryItem] = Field(default_factory=list)
 
 
 class SimulateResponse(BaseModel):

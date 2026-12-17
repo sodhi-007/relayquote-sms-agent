@@ -14,7 +14,7 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client as TwilioRestClient
 
 from app.config import Settings, get_settings
-from app.db import Conversation, Handoff, Message, utcnow
+from app.db import Conversation, Handoff, Message, ensure_utc, utcnow
 from app.engine import (
     build_intake_url,
     build_opt_in_resume_reply,
@@ -31,7 +31,7 @@ from app.rules import (
     hash_phone,
     mask_phone,
 )
-from app.schemas import InboundMedia, SimulateResponse
+from app.schemas import ChatHistoryItem, ChatHistoryResponse, InboundMedia, SimulateResponse
 from app.whatsapp_cloud import META_ROUTE_PREFIX, send_whatsapp_text
 
 logger = get_logger("angad_ai.ingest")
@@ -231,6 +231,49 @@ def _build_response(
         handoff_reason=handoff_reason,
         deduplicated=deduplicated,
         llm_called=llm_called,
+    )
+
+
+MAX_CHAT_HISTORY_ITEMS = 200
+
+
+def simulated_chat_history(
+    db: Session, phone: str, *, tenant_id: Optional[str] = None, settings: Optional[Settings] = None
+) -> ChatHistoryResponse:
+    """The web chat's past messages, plus each proposal at the moment it was sent.
+
+    Only simulated (web chat) conversations can be read: the phone is hashed with the simulator
+    salt, so a real WhatsApp or SMS number never matches.
+    """
+    from app.db import Proposal
+    from app.proposal_service import proposal_summary
+
+    cfg = settings or get_settings()
+    resolved_tenant = (tenant_id or cfg.default_tenant_id).strip() or cfg.default_tenant_id
+    p_hash = hash_phone(phone, f"simulator:{cfg.phone_hash_salt}")
+    conv = db.scalar(
+        select(Conversation).where(Conversation.tenant_id == resolved_tenant, Conversation.phone_hash == p_hash)
+    )
+    if conv is None:
+        return ChatHistoryResponse(workflow_step="INITIAL_CONTACT", consent_status="OPTED_IN")
+
+    items = [
+        ChatHistoryItem(
+            role="user" if m.direction == "INBOUND" else "agent", text=m.body, at=ensure_utc(m.created_at)
+        )
+        for m in db.scalars(select(Message).where(Message.conversation_id == conv.id))
+    ]
+    sent = db.scalars(
+        select(Proposal).where(Proposal.conversation_id == conv.id, Proposal.sent_at.is_not(None))
+    )
+    items += [
+        ChatHistoryItem(role="proposal", text=proposal_summary(p, cfg), at=ensure_utc(p.sent_at)) for p in sent
+    ]
+    items.sort(key=lambda item: item.at)
+    return ChatHistoryResponse(
+        workflow_step=conv.workflow_step,
+        consent_status=conv.consent_status,
+        items=items[-MAX_CHAT_HISTORY_ITEMS:],
     )
 
 

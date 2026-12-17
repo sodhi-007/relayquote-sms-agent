@@ -286,7 +286,7 @@ def proposal_summary(proposal: Proposal, settings: Optional[Settings] = None) ->
     n_uc, n_req = len(draft.use_cases), len(proposal.requests or [])
     scope = f"{n_uc} use case{'s' if n_uc != 1 else ''}"
     if n_req:
-        scope += f" answering all {n_req} of your request{'s' if n_req != 1 else ''}"
+        scope += " answering your request" if n_req == 1 else f" answering all {n_req} of your requests"
     url = build_proposal_url(proposal, settings)
     price = f"Phase 1 build {_money(pricing.phase1_build_usd)}"
     if pricing.later_phases_build_usd:

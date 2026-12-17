@@ -142,16 +142,25 @@ _CHAT_HTML = r"""<!doctype html>
     const sendBtn = document.getElementById("sendBtn");
     const resetBtn = document.getElementById("resetBtn");
 
+    // The chat ID stands in for a phone number. 32 random digits make it unguessable, so no one
+    // can read or write someone else's demo chat.
     function newPhone() {
-      const rand = Math.floor(1000000 + Math.random() * 8999999);
-      return "+1416" + rand;
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      return "web-" + Array.from(bytes, (b) => String(b % 10)).join("");
     }
 
     let phone = localStorage.getItem("angad_ai_chat_phone");
-    if (!phone) {
+    if (!phone || !phone.startsWith("web-")) {
       phone = newPhone();
       localStorage.setItem("angad_ai_chat_phone", phone);
     }
+
+    let shown = 0;        // history items already on screen
+    let currentStep = "INITIAL_CONTACT";
+    let pollTimer = null;
+    let polling = null;   // the background check in flight, if any
+    const POLL_MS = 5000;
 
     function escapeHtml(s) {
       return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -211,9 +220,10 @@ _CHAT_HTML = r"""<!doctype html>
     async function sendMessage(text) {
       const trimmed = (text || "").trim();
       if (!trimmed) return;
+      sendBtn.disabled = true;  // pauses the background check
+      if (polling) await polling.catch(() => {});
       appendBubble("user", trimmed);
       inputEl.value = "";
-      sendBtn.disabled = true;
       try {
         const resp = await fetch("/dev/simulate", {
           method: "POST",
@@ -225,8 +235,7 @@ _CHAT_HTML = r"""<!doctype html>
           return;
         }
         const data = await resp.json();
-        stepBadge.textContent = data.workflow_step + (data.client_type ? " · " + data.client_type : "");
-        renderChips(data.workflow_step);
+        setStep(data.workflow_step, data.client_type);
 
         if (data.reply) {
           const meta = `${data.workflow_step} · ${data.consent_status} · llm=${data.llm_called}`;
@@ -234,6 +243,8 @@ _CHAT_HTML = r"""<!doctype html>
         } else {
           appendBubble("sys", "(No reply sent — conversation is " + data.consent_status + ")");
         }
+        shown += data.reply ? 2 : 1;
+        await refreshHistory();
       } catch (err) {
         appendBubble("sys", "Network error: " + err.message);
       } finally {
@@ -247,18 +258,76 @@ _CHAT_HTML = r"""<!doctype html>
       sendMessage(inputEl.value);
     });
 
+    function setStep(step, clientType) {
+      currentStep = step;
+      stepBadge.textContent = step + (clientType ? " · " + clientType : "");
+      renderChips(step);
+      schedulePoll();
+    }
+
+    function renderItem(item) {
+      if (item.role === "user") {
+        appendBubble("user", item.text);
+      } else if (item.role === "proposal") {
+        appendBubble("agent", item.text, "Proposal sent automatically");
+      } else {
+        appendBubble("agent", item.text);
+      }
+    }
+
+    // Fetch the server's history and draw anything not on screen yet (e.g. the proposal).
+    async function refreshHistory() {
+      const resp = await fetch("/dev/chat-history", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone }),
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      data.items.slice(shown).forEach(renderItem);
+      shown = Math.max(shown, data.items.length);
+      if (data.workflow_step !== currentStep) setStep(data.workflow_step);
+      return data;
+    }
+
+    // While the proposal is being prepared, check every few seconds so it shows up by itself.
+    function schedulePoll() {
+      clearTimeout(pollTimer);
+      if (currentStep !== "DRAFTING") return;
+      pollTimer = setTimeout(async () => {
+        if (!sendBtn.disabled) {
+          polling = refreshHistory();
+          try { await polling; } catch (err) { /* try again on the next tick */ }
+          polling = null;
+        }
+        schedulePoll();
+      }, POLL_MS);
+    }
+
     resetBtn.addEventListener("click", () => {
       phone = newPhone();
       localStorage.setItem("angad_ai_chat_phone", phone);
       messagesEl.innerHTML = "";
-      stepBadge.textContent = "INITIAL_CONTACT";
+      shown = 0;
       appendBubble("sys", "Started a fresh chat session. Send 'Hello' to begin.");
-      renderChips("INITIAL_CONTACT");
+      setStep("INITIAL_CONTACT");
       inputEl.focus();
     });
 
-    appendBubble("sys", "Connected to live Angad AI Services backend. Type 'Hello' or click a quick reply below.");
-    renderChips("INITIAL_CONTACT");
+    (async () => {
+      renderChips("INITIAL_CONTACT");
+      try {
+        const data = await refreshHistory();
+        if (!data || data.items.length === 0) {
+          appendBubble("sys", "Connected to live Angad AI Services backend. Type 'Hello' or click a quick reply below.");
+        } else {
+          appendBubble("sys", "Earlier messages restored. Click New Chat to start over.");
+          setStep(data.workflow_step);
+        }
+      } catch (err) {
+        appendBubble("sys", "Network error: " + err.message);
+      }
+    })();
   </script>
 </body>
 </html>

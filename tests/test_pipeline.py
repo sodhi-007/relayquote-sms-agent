@@ -293,6 +293,14 @@ def test_form_intake_produces_a_proposal(test_client: TestClient) -> None:
         assert proposal.audit["rounds"][0] == {"step": "devise", "errors": []}
         proposal_token = proposal.token
 
+    # The web chat shows the proposal by itself: it is in the chat history once sent
+    history = test_client.post("/dev/chat-history", json={"phone": phone}).json()
+    assert history["workflow_step"] == "PROPOSAL_SENT"
+    roles = [item["role"] for item in history["items"]]
+    assert roles[0] == "user" and roles[-1] == "proposal"
+    assert f"/proposal/{proposal_token}" in history["items"][-1]["text"]
+    assert "Also we use Slack" in [i["text"] for i in history["items"]]
+
     replay = test_client.post("/dev/simulate", json={"phone": phone, "body": "DONE"}).json()
     assert replay["workflow_step"] == "PROPOSAL_SENT"
     assert f"/proposal/{proposal_token}" in replay["reply"] and "answering all 2 of your requests" in replay["reply"]

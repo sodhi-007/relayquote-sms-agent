@@ -18,10 +18,12 @@ from twilio.twiml.messaging_response import MessagingResponse
 from app.config import get_settings
 from app.db import Conversation, ensure_utc, get_db, init_db, utcnow
 from app.engine import ACTIVE_FOLLOWUP_STEPS, build_followup_nudge
-from app.ingest import process_inbound_sms, verify_twilio_signature
+from app.ingest import process_inbound_sms, simulated_chat_history, verify_twilio_signature
 from app.llm_client import close_http_client
 from app.rules import get_logger
 from app.schemas import (
+    ChatHistoryRequest,
+    ChatHistoryResponse,
     FollowupItem,
     FollowupRequest,
     FollowupResponse,
@@ -239,6 +241,22 @@ def dev_simulate(
         tenant_id=payload.tenant_id,
         simulated=True,
     )
+
+
+@app.post("/dev/chat-history", response_model=ChatHistoryResponse)
+def dev_chat_history(
+    payload: ChatHistoryRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ChatHistoryResponse:
+    """Past messages of one web chat, so the /chat page survives a reload and shows the proposal
+    as soon as it is sent. POST keeps the chat ID out of access logs. Same access rule as
+    /dev/simulate; only simulated conversations can be read.
+    """
+    settings = get_settings()
+    if not settings.demo_chat_enabled:
+        _require_api_key(request, settings.dev_api_key)
+    return simulated_chat_history(db, payload.phone, tenant_id=payload.tenant_id, settings=settings)
 
 
 @app.post("/jobs/followups", response_model=FollowupResponse)
