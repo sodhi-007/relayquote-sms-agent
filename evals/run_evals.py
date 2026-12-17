@@ -24,6 +24,7 @@ from sqlalchemy import func, select  # noqa: E402
 
 from app.config import clear_settings_cache, get_settings  # noqa: E402
 from app.db import (  # noqa: E402
+    Acceptance,
     Conversation,
     Handoff,
     IntakeDocument,
@@ -95,6 +96,7 @@ def _setup_database(tmp_dir: Path) -> str:
             init_db()
             with get_session_factory()() as db:
                 db.query(Job).delete()
+                db.query(Acceptance).delete()
                 db.query(Proposal).delete()
                 db.query(IntakeDocument).delete()
                 db.query(Quote).delete()
@@ -156,6 +158,8 @@ def _check_proposal(client: TestClient, conversation_id: str, expect: dict[str, 
     line_total = sum(i["amount_usd"] for i in pricing["build_items"])
     if line_total != pricing["total_build_usd"] or pricing["total_build_usd"] <= 0:
         failures.append(f"Build items sum to {line_total}, total says {pricing['total_build_usd']}")
+    if "version" in expect and proposal.version != expect["version"]:
+        failures.append(f"Expected proposal version {expect['version']}, got {proposal.version}")
     if "client_type" in expect and pricing["client_type"] != expect["client_type"]:
         failures.append(f"Expected client_type {expect['client_type']}, got {pricing['client_type']}")
 
@@ -393,6 +397,15 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
 
         if "proposal" in assertions and conversation_id:
             _check_proposal(client, conversation_id, assertions["proposal"], failures)
+
+        if "accepted_version" in assertions and conversation_id:
+            with get_session_factory()() as db:
+                locked = db.scalars(
+                    select(Acceptance).where(Acceptance.conversation_id == uuid.UUID(conversation_id))
+                ).all()
+                versions = [a.version for a in locked]
+                if versions != [assertions["accepted_version"]]:
+                    failures.append(f"Expected the scope lock on version {assertions['accepted_version']}, got {versions}")
 
         if "expected_message_count" in assertions and conversation_id:
             with get_session_factory()() as db:

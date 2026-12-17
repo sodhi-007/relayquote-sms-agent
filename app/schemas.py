@@ -175,6 +175,14 @@ class ProposalSizing(BaseModel):
     compliance_flags: list[ComplianceFlag] = Field(default_factory=list)
 
 
+class RevisionNote(BaseModel):
+    """How a revised proposal handled one requested change (C1, C2, ...)."""
+
+    change_id: str
+    outcome: Literal["done", "partly", "not_possible"]
+    explanation: str
+
+
 class ProposalDraft(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -186,6 +194,23 @@ class ProposalDraft(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
     phase1_deliverables: list[str] = Field(default_factory=list)
     sizing: ProposalSizing = Field(default_factory=ProposalSizing)
+    # Revisions only: exactly one note per change the client asked for.
+    revision_notes: list[RevisionNote] = Field(default_factory=list)
+
+
+ReplyIntentKind = Literal["change", "question", "accept", "reject", "unclear"]
+
+
+class ProposalReplyIntent(BaseModel):
+    """What a client's free-text reply to a sent proposal means (the AI only classifies)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    kind: ReplyIntentKind
+    changes: list[str] = Field(default_factory=list)  # each change to existing scope, one sentence
+    new_requests: list[str] = Field(default_factory=list)  # new things the client now asks for
+    drop_requests: list[str] = Field(default_factory=list)  # R ids the client no longer wants
+    answer: str = ""  # for a question: answered only from the proposal; "" if it does not say
 
 
 class WeakAnswer(BaseModel):
@@ -278,10 +303,18 @@ class ChatHistoryResponse(BaseModel):
     pending_prompt: Optional[str] = None
 
 
+class ReplyButton(BaseModel):
+    """A quick reply: a WhatsApp reply button, or a chip in the web chat. A tap sends ``title``."""
+
+    id: str
+    title: str = Field(max_length=20)
+
+
 class SimulateResponse(BaseModel):
     conversation_id: str
     tenant_id: str
     reply: str
+    reply_buttons: list[ReplyButton] = Field(default_factory=list)
     workflow_step: str
     consent_status: str
     client_type: Optional[str] = None

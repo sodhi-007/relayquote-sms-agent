@@ -34,6 +34,7 @@ from app.web_forms import router as web_forms_router
 from app.worker import start_worker, stop_worker
 from app.whatsapp_cloud import (
     parse_inbound_messages,
+    send_whatsapp_buttons,
     send_whatsapp_text,
     verify_meta_signature,
     verify_subscription,
@@ -213,6 +214,10 @@ def whatsapp_webhook(
         )
         if result.deduplicated or not result.reply:
             continue
+        if result.reply_buttons:
+            buttons = [(b.id, b.title) for b in result.reply_buttons]
+            if send_whatsapp_buttons(inbound.recipient, result.reply, buttons, settings=settings):
+                continue
         send_whatsapp_text(inbound.recipient, result.reply, settings=settings)
 
     return {"status": "ok"}

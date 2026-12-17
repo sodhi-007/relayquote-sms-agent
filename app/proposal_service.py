@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import Conversation, Job, Message, Proposal, utcnow
-from app.rules import decrypt_phone, format_sms_auto, get_logger
+from app.rules import can_send, decrypt_phone, format_sms_auto, get_logger
 from app.schemas import IntakeRecord, ProposalDraft, ProposalPricing, SpecificRequest
 
 logger = get_logger("angad_ai.proposals")
@@ -24,6 +24,12 @@ ACCEPT_BUTTON = ("proposal_accept", "Accept")
 CHANGES_BUTTON = ("proposal_changes", "Request changes")
 DECLINE_BUTTON = ("proposal_decline", "Not interested")
 BUTTONS_PROMPT = "Would you like to go ahead with this proposal?"
+PROPOSAL_BUTTONS = [ACCEPT_BUTTON, CHANGES_BUTTON, DECLINE_BUTTON]
+CONFIRM_BUTTON = ("scope_confirm", "CONFIRM")
+CLOSE_YES_BUTTON = ("close_yes", "Yes, close it")
+CLOSE_NO_BUTTON = ("close_no", "No, keep it open")
+
+OUTCOME_LABELS = {"done": "Done", "partly": "Partly done", "not_possible": "Not possible"}
 
 STATUS_LABELS = {
     "covered": "Covered",
@@ -75,7 +81,10 @@ def create_proposal(
     draft: ProposalDraft,
     pricing: ProposalPricing,
     audit: dict,
+    *,
+    ref: Optional[str] = None,
 ) -> Proposal:
+    """Store a new READY version. A revision passes the first version's ``ref`` to keep it."""
     version = (
         db.scalar(select(func.max(Proposal.version)).where(Proposal.conversation_id == conversation.id)) or 0
     ) + 1
@@ -89,7 +98,7 @@ def create_proposal(
         version=version,
         status="READY",
         token=secrets.token_urlsafe(16),
-        ref=f"AAS-P-{secrets.token_hex(3).upper()}",
+        ref=ref or f"AAS-P-{secrets.token_hex(3).upper()}",
         business_name=(intake.business_name or "")[:160],
         requests=requests,
         draft=draft_data,
@@ -100,6 +109,14 @@ def create_proposal(
     db.add(proposal)
     db.commit()
     return proposal
+
+
+def all_request_ids(db: Session, conversation_id: uuid.UUID) -> set[str]:
+    """Every request id used in any version, so a new request never reuses a withdrawn one's id."""
+    ids: set[str] = set()
+    for requests in db.scalars(select(Proposal.requests).where(Proposal.conversation_id == conversation_id)):
+        ids.update(str(r.get("id")) for r in requests or [])
+    return ids
 
 
 def build_proposal_url(proposal: Proposal, settings: Optional[Settings] = None, pdf: bool = False) -> str:
@@ -134,7 +151,10 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 .tag { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 8.5pt; font-weight: 600; white-space: nowrap; }
 .covered { background: #dcfce7; color: #166534; }
 .covered_with_constraint { background: #fef3c7; color: #92400e; }
-.not_feasible_now { background: #fee2e2; color: #991b1b; }
+.not_feasible_now, .not_possible { background: #fee2e2; color: #991b1b; }
+.done { background: #dcfce7; color: #166534; }
+.partly { background: #fef3c7; color: #92400e; }
+.notice { background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412; border-radius: 8px; padding: 10px 14px; margin: 0 0 14px; }
 .uc { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; margin: 8px 0; page-break-inside: avoid; }
 .uc .phase { float: right; font-size: 8.5pt; color: #0f766e; font-weight: 700; }
 .muted { color: #64748b; font-size: 9.5pt; }
@@ -161,8 +181,13 @@ def _li(items: list[str]) -> str:
 
 
 def render_proposal_html(
-    proposal: Proposal, settings: Optional[Settings] = None, *, for_pdf: bool = False
+    proposal: Proposal,
+    settings: Optional[Settings] = None,
+    *,
+    for_pdf: bool = False,
+    notice_html: str = "",
 ) -> str:
+    """``notice_html`` (already escaped) is shown at the top, e.g. "replaced by version 3"."""
     cfg = settings or get_settings()
     draft = ProposalDraft.model_validate(proposal.draft)
     pricing = ProposalPricing.model_validate(proposal.pricing)
@@ -179,12 +204,40 @@ def render_proposal_html(
         f"<h1>AI proposal for {_e(title)}</h1>",
         f"<div class='meta'>Reference {_e(proposal.ref)} &middot; Version {proposal.version} &middot; {created:%B %d, %Y}</div></div>",
     ]
+    if notice_html:
+        parts.append(f"<div class='notice'>{notice_html}</div>")
     if not for_pdf:
         parts.append(
             f"<div class='actions'><a href='{_e(build_proposal_url(proposal, cfg, pdf=True))}'>Download PDF</a></div>"
         )
 
     parts.append(f"<h2>Summary</h2><p>{_e(draft.executive_summary)}</p>")
+
+    audit = proposal.audit or {}
+    changes = {str(c.get("id")): str(c.get("text") or "") for c in audit.get("requested_changes") or []}
+    dropped = list(audit.get("dropped_requests") or [])
+    added = list(audit.get("added_requests") or [])
+    if draft.revision_notes or dropped or added:
+        rows = [
+            f"<tr><td><strong>{_e(n.change_id)}</strong></td><td>{_e(changes.get(n.change_id, ''))}</td>"
+            f"<td><span class='tag {_e(n.outcome)}'>{_e(OUTCOME_LABELS[n.outcome])}</span></td><td>{_e(n.explanation)}</td></tr>"
+            for n in draft.revision_notes
+        ]
+        rows += [
+            f"<tr><td><strong>{_e(a.get('id'))}</strong></td><td>{_e(a.get('text'))}</td>"
+            "<td><span class='tag done'>Added</span></td><td>Added as a new request; see how it is handled under "
+            "Your requests.</td></tr>"
+            for a in added
+        ]
+        rows += [
+            f"<tr><td><strong>{_e(d.get('id'))}</strong></td><td>{_e(d.get('text'))}</td>"
+            "<td><span class='tag partly'>Removed</span></td><td>Removed at your request.</td></tr>"
+            for d in dropped
+        ]
+        parts.append(
+            f"<h2>What changed in version {proposal.version}</h2><table><thead><tr><th>#</th><th>You asked</th>"
+            f"<th>Outcome</th><th>What we did</th></tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        )
 
     if requests:
         by_id = {c.request_id: c for c in draft.request_coverage}
@@ -250,9 +303,10 @@ def render_proposal_html(
         parts.append(f"<h2>Assumptions</h2>{_li(draft.assumptions)}")
     parts.append(
         f"<h2>Phase 1 deliverables</h2>{_li(draft.phase1_deliverables)}"
-        "<h2>Next steps</h2><p>To go ahead, tap <strong>Accept</strong> in WhatsApp (or reply \"Accept\"). "
-        "Angad will then confirm the Phase 1 scope with you and send the contract. "
-        "Want something different? Tap <strong>Request changes</strong> and describe it.</p>"
+        "<h2>Next steps</h2><p>To go ahead, tap <strong>Accept</strong> in WhatsApp (or reply \"Accept\"), "
+        "then reply <strong>CONFIRM</strong> to lock the Phase 1 scope. Angad will then send the contract. "
+        "Want something different? Tap <strong>Request changes</strong> and describe it, and you will get an "
+        "updated version.</p>"
     )
     if cfg.portfolio_url:
         parts.append(
@@ -266,12 +320,12 @@ def render_proposal_html(
     return "".join(parts)
 
 
-def render_proposal_pdf(proposal: Proposal, settings: Optional[Settings] = None) -> bytes:
+def render_proposal_pdf(proposal: Proposal, settings: Optional[Settings] = None, notice_html: str = "") -> bytes:
     try:
         from weasyprint import HTML
     except (ImportError, OSError) as exc:  # OSError: pango/cairo system libraries missing
         raise PdfUnavailable(str(exc)) from exc
-    return HTML(string=render_proposal_html(proposal, settings, for_pdf=True)).write_pdf()
+    return HTML(string=render_proposal_html(proposal, settings, for_pdf=True, notice_html=notice_html)).write_pdf()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -292,9 +346,10 @@ def proposal_summary(proposal: Proposal, settings: Optional[Settings] = None) ->
     if pricing.later_phases_build_usd:
         price += f" ({_money(pricing.total_build_usd)} all phases)"
     monthly = f", running costs about {_money(pricing.monthly_low_usd)}-{_money(pricing.monthly_high_usd)}/mo"
-    text = f"Your AI proposal is ready: {scope}. {price}{monthly}. View it here: {url}"
+    lead = "Your AI proposal is ready" if proposal.version == 1 else f"Your updated proposal (v{proposal.version}) is ready"
+    text = f"{lead}: {scope}. {price}{monthly}. View it here: {url}"
     if len(text) > 320:
-        text = f"Your AI proposal is ready: {scope}. {price}. View it here: {url}"
+        text = f"{lead}: {scope}. {price}. View it here: {url}"
     return format_sms_auto(text)
 
 
@@ -330,6 +385,8 @@ def deliver_proposal(
     )
 
     cfg = settings or get_settings()
+    if not can_send(conversation):
+        return False  # kill switch: opted out, rejected or archived
     summary = proposal_summary(proposal, cfg)
     address = decrypt_phone(conversation.phone_encrypted, cfg) or ""
 
@@ -356,9 +413,7 @@ def deliver_proposal(
     _record_outbound(db, conversation, message_id, caption)
     proposal.whatsapp_message_id = message_id
 
-    buttons_id = send_whatsapp_buttons(
-        recipient, BUTTONS_PROMPT, [ACCEPT_BUTTON, CHANGES_BUTTON, DECLINE_BUTTON], settings=cfg
-    )
+    buttons_id = send_whatsapp_buttons(recipient, BUTTONS_PROMPT, PROPOSAL_BUTTONS, settings=cfg)
     if buttons_id:
         _record_outbound(db, conversation, buttons_id, BUTTONS_PROMPT)
     db.commit()

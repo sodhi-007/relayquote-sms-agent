@@ -23,6 +23,7 @@ from app.engine import (
 )
 from app.llm_client import LLMClient
 from app.rules import (
+    can_send,
     decrypt_phone,
     encrypt_twilio_address,
     format_sms,
@@ -31,7 +32,7 @@ from app.rules import (
     hash_phone,
     mask_phone,
 )
-from app.schemas import ChatHistoryItem, ChatHistoryResponse, InboundMedia, SimulateResponse
+from app.schemas import ChatHistoryItem, ChatHistoryResponse, InboundMedia, ReplyButton, SimulateResponse
 from app.whatsapp_cloud import META_ROUTE_PREFIX, send_whatsapp_text
 
 logger = get_logger("angad_ai.ingest")
@@ -72,8 +73,8 @@ def send_proactive_sms(
     /webhooks/whatsapp; otherwise the signed Twilio route is used. Never logs raw phone numbers.
     """
     cfg = settings or get_settings()
-    if conversation.consent_status != "OPTED_IN":
-        return False
+    if not can_send(conversation):
+        return False  # kill switch: opted out, rejected or archived
 
     to_address = decrypt_phone(conversation.phone_encrypted, cfg)
     if not to_address:
@@ -204,6 +205,7 @@ def _build_response(
     llm_called: bool,
     handoff_reason: Optional[str] = None,
     settings: Optional[Settings] = None,
+    buttons: Optional[list[tuple[str, str]]] = None,
 ) -> SimulateResponse:
     cfg = settings or get_settings()
     collected = dict(conversation.collected_fields or {})
@@ -218,6 +220,7 @@ def _build_response(
         conversation_id=str(conversation.id),
         tenant_id=conversation.tenant_id,
         reply=reply,
+        reply_buttons=[ReplyButton(id=bid, title=title) for bid, title in buttons or []],
         workflow_step=conversation.workflow_step,
         consent_status=conversation.consent_status,
         client_type=conversation.client_type,
@@ -513,6 +516,7 @@ def process_inbound_sms(
         media=media,
         settings=cfg,
         llm_client=llm_client,
+        message_sid=sid,
     )
 
     inbound_msg.llm_called = turn_result.llm_called
@@ -555,4 +559,5 @@ def process_inbound_sms(
         llm_called=turn_result.llm_called,
         handoff_reason=turn_result.handoff_reason,
         settings=cfg,
+        buttons=turn_result.buttons if safe_reply else None,
     )

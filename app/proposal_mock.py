@@ -15,8 +15,10 @@ from app.schemas import (
     DevisedUseCase,
     DiscoveryItem,
     ProposalDraft,
+    ProposalReplyIntent,
     ProposalSizing,
     RequestCoverage,
+    RevisionNote,
 )
 
 _INFEASIBLE = ("guarantee", "100%", "replace all", "facial recognition", "fully autonomous", "no human")
@@ -220,28 +222,137 @@ def mock_devise_proposal(payload: dict[str, Any]) -> ProposalDraft:
     for uc in use_cases:
         uc.addresses_requests = [c.request_id for c in coverage if c.use_case_ref == uc.ref]
 
-    name = str(intake.get("business_name") or "your business")
-    first = [uc.name for uc in use_cases if uc.phase == 1]
-    later = [uc.name for uc in use_cases if uc.phase == 2]
-    summary = f"A phased plan for {name}. Phase 1 delivers {_join(first)}, covering the requests you listed"
-    summary += f"; {_join(later)} can follow once phase 1 is running smoothly." if later else "."
-    return ProposalDraft(
-        executive_summary=summary,
+    draft = ProposalDraft(
+        executive_summary="",
         use_cases=use_cases,
         request_coverage=coverage,
         discovery_items=discovery,
         constraints=["Read access to the systems listed in your intake.", "A staff member to review outputs in the first weeks."],
         assumptions=["Volumes stay close to what you described."],
-        phase1_deliverables=[f"{n} running on your real workflow" for n in first][:3]
-        + [
-            "Connections to your listed tools, tested end to end",
-            "A short handover session and written runbook for your team",
-        ],
         sizing=ProposalSizing(
             monthly_volume=_volume(str(intake.get("monthly_volume") or "")),
             compliance_flags=flags,  # type: ignore[arg-type]
         ),
     )
+    _finish(draft, str(intake.get("business_name") or "your business"))
+    return draft
+
+
+def _finish(draft: ProposalDraft, business: str) -> None:
+    """Summary, deliverables and request links, derived from the use cases and coverage."""
+    for uc in draft.use_cases:
+        uc.addresses_requests = [c.request_id for c in draft.request_coverage if c.use_case_ref == uc.ref]
+    first = [uc.name for uc in draft.use_cases if uc.phase == 1]
+    later = [uc.name for uc in draft.use_cases if uc.phase == 2]
+    summary = f"A phased plan for {business}. Phase 1 delivers {_join(first)}, covering the requests you listed"
+    summary += f"; {_join(later)} can follow once phase 1 is running smoothly." if later else "."
+    draft.executive_summary = summary
+    draft.phase1_deliverables = [f"{n} running on your real workflow" for n in first][:3] + [
+        "Connections to your listed tools, tested end to end",
+        "A short handover session and written runbook for your team",
+    ]
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 3: replies to a sent proposal, and revisions
+# ---------------------------------------------------------------------------------------------
+
+_ACCEPT_PHRASES = ("go ahead", "let's do it", "lets do it", "sounds good", "we accept", "approved", "deal", "let's proceed")
+_REJECT_PHRASES = ("not interested", "no longer interested", "we'll pass", "we will pass", "not for us", "cancel this")
+_REMOVE_WORDS = ("remove", "drop", "without", "don't need", "do not need", "no longer need", "skip")
+_CHEAPER_WORDS = ("cheaper", "lower", "reduce", "budget", "too expensive", "cost less", "smaller")
+_SOONER_WORDS = ("phase 1", "sooner", "first", "right away")
+_ADD_WORDS = ("add", "also", "include", "integrate", "connect", "need", "want", "support")
+_UNANSWERABLE = ("how long", "when can", "timeline", "start date", "who will", "references")
+_CHANGE_VERBS = ("can you add", "could you add", "can we add", "can you remove", "could you remove", "can we remove",
+                 "can you make", "could you make", "can we move", "please add", "please remove")
+
+# "Can you also add X?" is a request phrased as a question.
+_REQUEST_QUESTION = re.compile(
+    r"\b(can|could|would)\s+(you|we)\s+(also\s+|please\s+)?(add|include|remove|drop|make|move|integrate|connect)\b"
+)
+
+
+def _says(text: str, phrases: tuple[str, ...]) -> bool:
+    """Whole words or phrases only ("deal" is not in "ideally")."""
+    return any(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", text, re.IGNORECASE) for p in phrases)
+
+
+def mock_classify_reply(context: dict[str, Any]) -> ProposalReplyIntent:
+    text = str(context.get("client_message") or "").strip()
+    lowered = text.lower()
+    if _says(lowered, _ACCEPT_PHRASES):
+        return ProposalReplyIntent(kind="accept")
+    if _says(lowered, _REJECT_PHRASES):
+        return ProposalReplyIntent(kind="reject")
+    if lowered.endswith("?") and not _says(lowered, _CHANGE_VERBS) and not _REQUEST_QUESTION.search(lowered):
+        if _says(lowered, _UNANSWERABLE):
+            return ProposalReplyIntent(kind="question")  # the proposal does not say
+        return ProposalReplyIntent(
+            kind="question",
+            answer="Everything included is listed in your proposal, under each use case and in the Phase 1 deliverables.",
+        )
+    drops = [r.upper() for r in re.findall(r"\b[rR]\d{1,2}\b", text)] if _says(lowered, _REMOVE_WORDS) else []
+    if drops:
+        return ProposalReplyIntent(kind="change", drop_requests=drops)
+    if _says(lowered, _REMOVE_WORDS + _CHEAPER_WORDS) or "phase" in lowered:
+        return ProposalReplyIntent(kind="change", changes=[_clip(text, 200)])
+    if _says(lowered, _ADD_WORDS):
+        return ProposalReplyIntent(kind="change", new_requests=[_clip(text, 200)])
+    if len(lowered.split()) >= 4:
+        return ProposalReplyIntent(kind="change", changes=[_clip(text, 200)])
+    return ProposalReplyIntent(kind="unclear")
+
+
+def _matches_use_case(text: str, uc: DevisedUseCase) -> bool:
+    return uc.ref.lower() in text.lower() or bool(_stems(text) & _stems(uc.name))
+
+
+def mock_revise_proposal(payload: dict[str, Any]) -> ProposalDraft:
+    """Rebuild from the updated requests, then apply each numbered change in a simple, visible way."""
+    draft = mock_devise_proposal(payload)
+    business = str((payload.get("client_intake") or {}).get("business_name") or "your business")
+    notes: list[RevisionNote] = []
+    for change in payload.get("requested_changes") or []:
+        cid, text = str(change.get("id")), str(change.get("text") or "")
+        lowered = text.lower()
+        others = draft.use_cases[1:]
+        if _says(lowered, _REMOVE_WORDS) and (target := next((u for u in others if _matches_use_case(text, u)), None)):
+            draft.use_cases.remove(target)
+            for cov in draft.request_coverage:
+                if cov.use_case_ref == target.ref:
+                    cov.use_case_ref = draft.use_cases[0].ref
+                    cov.explanation = f"{draft.use_cases[0].ref} ({draft.use_cases[0].name}) now handles this."
+            notes.append(RevisionNote(change_id=cid, outcome="done", explanation=f"Removed {target.name} from the proposal."))
+        elif _says(lowered, _CHEAPER_WORDS):
+            movable = [u for u in others if u.phase == 1]
+            for uc in movable:
+                uc.phase = 2
+            if movable:
+                notes.append(RevisionNote(
+                    change_id=cid, outcome="partly",
+                    explanation=f"Moved {_join([u.name for u in movable])} to phase 2, so the Phase 1 build is smaller.",
+                ))
+            else:
+                notes.append(RevisionNote(
+                    change_id=cid, outcome="not_possible",
+                    explanation="Phase 1 is already the smallest useful scope; removing more would leave your main request unsolved.",
+                ))
+        elif _says(lowered, _SOONER_WORDS) and (later := [u for u in others if u.phase == 2]):
+            for uc in later:
+                uc.phase = 1
+            notes.append(RevisionNote(
+                change_id=cid, outcome="done", explanation=f"Moved {_join([u.name for u in later])} into phase 1.",
+            ))
+        else:
+            notes.append(RevisionNote(
+                change_id=cid, outcome="done", explanation=f"Updated this version to reflect: {_clip(text, 150)}",
+            ))
+    _finish(draft, business)
+    draft.revision_notes = notes
+    return draft
+
+
 
 
 def mock_critique_proposal(review: dict[str, Any]) -> CriticVerdict:

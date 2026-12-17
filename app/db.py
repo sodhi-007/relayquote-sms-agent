@@ -312,6 +312,8 @@ class Proposal(Base):
     __tablename__ = "proposals"
     __table_args__ = (
         UniqueConstraint("conversation_id", "version", name="uq_proposals_conversation_version"),
+        # Every version of one client's proposal shares its reference (AAS-P-XXXXXX v1, v2, ...).
+        UniqueConstraint("ref", "version", name="uq_proposals_ref_version"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -330,10 +332,11 @@ class Proposal(Base):
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     # READY -> SENT, or DISCARDED if the client opted out / walked away while it was drafted.
-    # Phase 3 adds SUPERSEDED, ACCEPTED and REJECTED.
+    # A sent version later becomes SUPERSEDED (a newer version was sent), ACCEPTED (the client
+    # confirmed its Phase 1 scope) or REJECTED (the client closed the request).
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
     token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
-    ref: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    ref: Mapped[str] = mapped_column(String(32), nullable=False)
     business_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     requests: Mapped[list[dict[str, Any]]] = mapped_column(JSONBType, nullable=False, default=list)
     draft: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
@@ -345,6 +348,39 @@ class Proposal(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
     sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Acceptance(Base):
+    """The written scope lock: which exact proposal version the client confirmed, and how.
+
+    ``content_hash`` is the proposal's hash at the moment of confirmation, and
+    ``confirm_message_sid`` the client's CONFIRM message, so the agreed scope can be proven later.
+    """
+
+    __tablename__ = "acceptances"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    proposal_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("proposals.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    confirm_message_sid: Mapped[str] = mapped_column(String(128), nullable=False)
+    confirmed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
 
 
 _engine: Optional[Engine] = None
