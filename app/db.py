@@ -67,6 +67,7 @@ class Conversation(Base):
     phone_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     phone_masked: Mapped[str] = mapped_column(String(32), nullable=False, default="***")
     phone_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    twilio_from_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     consent_status: Mapped[str] = mapped_column(String(32), nullable=False, default="OPTED_IN")
     consent_updated_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -275,6 +276,7 @@ def _ensure_conversation_columns(engine: Engine) -> None:
     existing = {col["name"] for col in inspector.get_columns("conversations")}
     additions = [
         ("phone_encrypted", "TEXT"),
+        ("twilio_from_encrypted", "TEXT"),
         ("client_type", "VARCHAR(32)"),
         ("form_token", "VARCHAR(64)"),
         ("quote_token", "VARCHAR(64)"),

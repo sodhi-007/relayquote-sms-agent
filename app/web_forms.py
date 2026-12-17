@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -53,6 +54,11 @@ _CHAT_HTML = r"""<!doctype html>
       padding: 6px 10px; font-size: 0.76rem; font-weight: 600; cursor: pointer;
     }
     .reset-btn:hover { background: #475569; }
+    .wa-btn {
+      background: #16a34a; color: #fff; border-radius: 8px; padding: 6px 10px;
+      font-size: 0.76rem; font-weight: 600; text-decoration: none;
+    }
+    .wa-btn:hover { background: #15803d; }
     #messages {
       flex: 1; overflow-y: auto; padding: 18px 16px; display: flex; flex-direction: column; gap: 10px;
     }
@@ -106,6 +112,7 @@ _CHAT_HTML = r"""<!doctype html>
       </div>
       <div class="hdr-right">
         <span id="stepBadge" class="badge">INITIAL_CONTACT</span>
+        <!--WHATSAPP_LINK-->
         <button id="resetBtn" class="reset-btn" type="button">New Chat</button>
       </div>
     </header>
@@ -249,8 +256,15 @@ _CHAT_HTML = r"""<!doctype html>
 @router.get("/", response_class=HTMLResponse)
 @router.get("/chat", response_class=HTMLResponse)
 def live_chat_ui() -> HTMLResponse:
-    """Real-time mobile & desktop Web Chat UI backed by the exact same SMS intake pipeline."""
-    return HTMLResponse(content=_CHAT_HTML)
+    """Real-time mobile & desktop Web Chat UI backed by the exact same intake pipeline."""
+    digits = re.sub(r"\D", "", get_settings().whatsapp_display_number or "")
+    link = (
+        f'<a class="wa-btn" href="https://wa.me/{digits}?text=Hello" target="_blank" '
+        f'rel="noopener noreferrer">WhatsApp</a>'
+        if digits
+        else ""
+    )
+    return HTMLResponse(content=_CHAT_HTML.replace("<!--WHATSAPP_LINK-->", link))
 
 _BASE_STYLE = """
 <style>
@@ -298,6 +312,15 @@ def _page(title: str, body_html: str) -> HTMLResponse:
     return HTMLResponse(content=doc)
 
 
+def _form_reply_instructions(prompt: str, queued: bool) -> str:
+    if queued:
+        return (
+            f"Your {prompt} is queued for delivery. "
+            "If it doesn't arrive, reply DONE in the conversation where you started to receive it."
+        )
+    return f"Reply DONE in the conversation where you started to receive your {prompt}."
+
+
 def _lookup_conversation_by_form_token(db: Session, token: str, expected_type: str) -> Conversation:
     conv = db.scalar(select(Conversation).where(Conversation.form_token == token))
     if conv is None or (conv.client_type and conv.client_type != expected_type):
@@ -338,7 +361,7 @@ def get_individual_form(token: str, db: Session = Depends(get_db)) -> HTMLRespon
     body = f"""
     <span class='pill'>Angad AI Services · Individual / Small Team (&le;10 Users)</span>
     <h1>AI Enablement Requirements</h1>
-    <p class='sub'>Takes ~2 minutes. We'll match tailored AI use cases and send your itemized quote over SMS.</p>
+    <p class='sub'>Takes ~2 minutes. We'll match tailored AI use cases and send your itemized quote in your chat.</p>
     <form method='post' action='/req/individual/{html.escape(token)}'>
       <label for='name'>Your Name</label>
       <input id='name' name='name' type='text' required placeholder='Alex Rivera'/>
@@ -402,6 +425,7 @@ async def submit_individual_form(
         settings=settings,
     )
     proactive_sent = send_proactive_sms(db, conv, next_sms, settings=settings)
+    instructions = _form_reply_instructions("sizing question", proactive_sent)
 
     if wants_json:
         return JSONResponse(
@@ -410,21 +434,17 @@ async def submit_individual_form(
                 "submission_id": str(submission.id),
                 "workflow_step": conv.workflow_step,
                 "proactive_sms_sent": proactive_sent,
+                "reply_instructions": instructions,
                 "next_sms_preview": next_sms,
                 "selected_use_case_ids": conv.collected_fields.get("selected_use_case_ids", []),
             }
         )
 
-    sms_note = (
-        "We just texted your tailored clarifying question(s) via SMS—reply there to receive your itemized quote."
-        if proactive_sent
-        else "Return to your SMS thread and reply <strong>DONE</strong> to receive your tailored clarifying questions and quote."
-    )
     body = f"""
     <span class='pill'>Submission Received</span>
     <h1>Thanks, {html.escape(validated.name)}!</h1>
     <p class='sub'>Angad AI Services analyzed your workflow bottlenecks and prepared your next step.</p>
-    <div class='notice'>{sms_note}</div>
+    <div class='notice'>{instructions}</div>
     """
     return _page("Requirements Submitted — Angad AI Services", body)
 
@@ -456,7 +476,7 @@ def get_org_form(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
     body = f"""
     <span class='pill'>Angad AI Services · Organization (&gt;10 Users)</span>
     <h1>Organization AI Enablement Intake</h1>
-    <p class='sub'>Share your stack, workflows, and compliance needs. We'll shortlist high-ROI AI use cases for your confirmation over SMS.</p>
+    <p class='sub'>Share your stack, workflows, and compliance needs. We'll shortlist high-ROI AI use cases for your confirmation in your chat.</p>
     <form method='post' action='/req/org/{html.escape(token)}'>
       <label for='company_name'>Company Name</label>
       <input id='company_name' name='company_name' type='text' required placeholder='Northstar Logistics Inc.'/>
@@ -529,6 +549,7 @@ async def submit_org_form(
         settings=settings,
     )
     proactive_sent = send_proactive_sms(db, conv, next_sms, settings=settings)
+    instructions = _form_reply_instructions("numbered shortlist of use cases", proactive_sent)
 
     if wants_json:
         return JSONResponse(
@@ -537,21 +558,17 @@ async def submit_org_form(
                 "submission_id": str(submission.id),
                 "workflow_step": conv.workflow_step,
                 "proactive_sms_sent": proactive_sent,
+                "reply_instructions": instructions,
                 "next_sms_preview": next_sms,
                 "selected_use_case_ids": conv.collected_fields.get("selected_use_case_ids", []),
             }
         )
 
-    sms_note = (
-        "We just texted your shortlisted AI use cases via SMS—reply with your preferred numbers to confirm."
-        if proactive_sent
-        else "Return to your SMS thread and reply <strong>DONE</strong> to receive your numbered shortlist of Selected Use Cases."
-    )
     body = f"""
     <span class='pill'>Organization Intake Received</span>
     <h1>Thanks, {html.escape(validated.company_name)}!</h1>
     <p class='sub'>We matched your stack and priorities against our AI Enablement catalog.</p>
-    <div class='notice'>{sms_note}</div>
+    <div class='notice'>{instructions}</div>
     """
     return _page("Organization Intake Submitted — Angad AI Services", body)
 
@@ -660,7 +677,7 @@ def get_quote_html(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
 
     <p class='sub' style='margin-top:20px'>
       JSON API: <a href='/quote/{html.escape(token)}.json'>/quote/{html.escape(token)}.json</a> ·
-      Reply <strong>HUMAN</strong> in your SMS thread anytime to speak directly with Angad.
+      Reply <strong>HUMAN</strong> in your chat anytime to speak directly with Angad.
     </p>
     """
     return _page(f"Quote {detail.quote_ref} — Angad AI Services", body)

@@ -1,8 +1,8 @@
-# Angad AI Services — SMS Client Intake, RAG Discovery & Automated Quoting Pipeline
+# Angad AI Services — WhatsApp & SMS Client Intake, RAG Discovery & Automated Quoting Pipeline
 
-A durable, backend-first **AI Enablement Client Intake & Automated Quoting Engine** built with **FastAPI**, **Pydantic v2**, **SQLAlchemy 2.0**, **PostgreSQL 16**, and **Twilio SMS / WhatsApp webhooks**.
+A durable, backend-first **AI Enablement Client Intake & Automated Quoting Engine** built with **FastAPI**, **Pydantic v2**, **SQLAlchemy 2.0**, **PostgreSQL 16**, the **Meta WhatsApp Cloud API**, and optional **Twilio SMS / WhatsApp webhooks**.
 
-Prospects text in over SMS/WhatsApp, get classified into an **Individual / Small Team (`<=10` users)** or **Organization (`>10` users)** track, complete a mobile-friendly tokenized requirements form, undergo local TF-IDF RAG + structured LLM use-case analysis and concise SMS sizing clarifications, and receive a **100% deterministically computed itemized quote** backed by `knowledge_base/tech_stack_pricing.yaml`.
+Prospects message in over WhatsApp (Meta Cloud API), the live web chat, or Twilio SMS, get classified into an **Individual / Small Team (`<=10` users)** or **Organization (`>10` users)** track, complete a mobile-friendly tokenized requirements form, undergo local TF-IDF RAG + structured LLM use-case analysis and concise SMS sizing clarifications, and receive a **100% deterministically computed itemized quote** backed by `knowledge_base/tech_stack_pricing.yaml`.
 
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
 - **Live Railway API:** https://api-production-7a272805.up.railway.app
@@ -48,7 +48,7 @@ stateDiagram-v2
   - `knowledge_base/tech_stack_pricing.yaml`: Pure-Python unit pricing for LLM APIs (fast/frontier), hosting/Postgres+pgvector tiers, Twilio SMS/A2P, OCR/TTS/webhook APIs, private LLM hosting, and Angad AI Services build/retainer fees.
 - **Mobile-Friendly Web Forms & Itemized Quotes (`app/web_forms.py`):**
   - `GET` / `POST /req/individual/{token}` and `GET` / `POST /req/org/{token}` (accepts both HTML form POSTs and JSON).
-  - Proactive outbound Twilio REST SMS on form submission when `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER` are configured (using Fernet-encrypted `phone_encrypted`, never logged); otherwise instructs user to text `"DONE"` for TwiML handoff.
+  - After form submission, an optional Twilio REST message uses the addresses from the signed inbound webhook. Replying `DONE` in the original chat retrieves the current prompt, including after a delivery failure.
   - `GET /quote/{token}` (itemized HTML quote) and `GET /quote/{token}.json` (structured JSON).
 - **Performance, Privacy & SMS Hygiene (`app/llm_client.py`, `app/rules.py`):**
   - Pooled module-level `httpx.Client` across OpenAI and Gemini structured JSON calls (plus deterministic offline `MOCK_LLM=true`).
@@ -73,13 +73,16 @@ relayquote-sms-agent/
 │   ├── rag_analyzer.py            # Pure-Python TF-IDF + tag retrieval & LLM requirements analyzer
 │   ├── pricing_engine.py          # Pure-Python deterministic cost calculator (zero LLM math)
 │   ├── engine.py                  # 7-state orchestrator & handoff_to_human()
-│   ├── ingest.py                  # Twilio signature, MessageSid dedup, CASL gate, proactive REST SMS
+│   ├── ingest.py                  # Shared intake: MessageSid dedup, CASL gate, channel-aware proactive sends
+│   ├── whatsapp_cloud.py          # Meta Cloud API: verify handshake, X-Hub-Signature-256, parsing, Graph sends
 │   ├── web_forms.py               # /req/individual/{token}, /req/org/{token}, /quote/{token}[.json]
-│   └── main.py                    # FastAPI app (/health, /webhooks/twilio, /dev/simulate, /jobs/followups)
+│   └── main.py                    # FastAPI app (/health, /webhooks/whatsapp, /webhooks/twilio, /dev/simulate, /jobs/followups)
 ├── scripts/
 │   └── chat_cli.py                # Interactive terminal simulator with :submit and :quote helpers
 ├── tests/
-│   └── test_pipeline.py           # Full Individual/Org E2E, pricing math, CASL, Twilio & PIPEDA tests
+│   ├── test_pipeline.py           # Full Individual/Org E2E, pricing math, CASL, Twilio & PIPEDA tests
+│   ├── test_prompt_replay.py      # DONE replays the current prompt without advancing state
+│   └── test_whatsapp_cloud.py     # Meta handshake, signatures, dedup, BSUID users, STOP, form follow-ups
 ├── evals/
 │   ├── cases.json                 # 18 automated end-to-end scenarios
 │   ├── run_evals.py               # Deterministic + optional LLM-as-a-judge runner
@@ -92,6 +95,31 @@ relayquote-sms-agent/
 ---
 
 ## Quickstart & Verification
+
+### Try the conversation on your phone
+
+Open the [live web chat](https://api-production-7a272805.up.railway.app/chat), send `Hello`, and answer the team-size question. Open the form link, submit the form, then return to the same chat and send `DONE`. An individual or small team receives a sizing question. An organization first receives a numbered list of use cases and can reply with the numbers it wants or `ALL`. Answer the sizing questions to receive the itemized quote link.
+
+### WhatsApp setup (Meta Cloud API, free test number)
+
+WhatsApp is the primary phone channel. Meta's free test number can send the agent's own LLM-written replies to phone numbers you register as test recipients. These are free-form replies within the 24-hour customer service window that opens when the user messages first. Meta's current pricing includes 1,000 free service messages per month per business number.
+
+1. At [developers.facebook.com](https://developers.facebook.com/apps), create an app with the **Connect with customers through WhatsApp** use case (or add the WhatsApp product).
+2. Open **WhatsApp → API Setup**. Copy the **Phone number ID** and generate an access token. Temporary tokens expire quickly, so for a lasting demo create a System User token with `whatsapp_business_messaging` and `whatsapp_business_management`. Add and verify your own phone number as a test recipient.
+3. Copy **App settings → Basic → App secret**.
+4. On Railway, set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, a random `WHATSAPP_VERIFY_TOKEN`, and optionally `WHATSAPP_DISPLAY_NUMBER`.
+5. Open **WhatsApp → Configuration** (or **Use cases → Customize → Configuration**). Set **Callback URL** to `https://api-production-7a272805.up.railway.app/webhooks/whatsapp` and **Verify token** to the same `WHATSAPP_VERIFY_TOKEN`. Click **Verify and save**, then subscribe to the `messages` field.
+6. From your phone, send `Hello` to the test number on WhatsApp.
+
+If replies don't arrive, check `railway logs --service api` for `whatsapp_send_failed`. `meta_error_code=131030` means the recipient isn't in the test number's allowed list. `190` means the access token expired. A `whatsapp_signature_invalid` event means `WHATSAPP_APP_SECRET` is wrong. [Meta: Get started](https://developers.facebook.com/docs/whatsapp/cloud-api/get-started) · [Meta: Webhooks](https://developers.facebook.com/docs/whatsapp/cloud-api/guides/set-up-webhooks)
+
+### Twilio (optional)
+
+For SMS, the sender must support custom two-way messaging. On the Twilio Free Units trial, both SMS and WhatsApp restrict outbound messages to Twilio templates and exclude inline TwiML replies. The trial can forward a real inbound text to Railway and show a successful webhook while the handset receives no agent reply. [Twilio SMS trial](https://www.twilio.com/docs/usage/trials/try-out-sms#receive-and-reply-to-sms-messages) · [Twilio WhatsApp trial](https://www.twilio.com/docs/usage/trials/try-out-whatsapp#receive-and-reply-to-whatsapp-messages)
+
+On an upgraded account, use an active SMS-capable number. If the existing number is active there, start with it. In its messaging configuration, set **A message comes in** to **Webhook**, select **HTTP POST**, and save `https://api-production-7a272805.up.railway.app/webhooks/twilio`. For WhatsApp, configure the same incoming webhook on the WhatsApp-enabled sender or supported development Sandbox and start the conversation from the handset. After sending `Hello`, check the inbound entry and the matching outbound reply in **Monitor → Logs → Messaging**. A failed or undelivered reply has delivery details that can identify the next fix. [Twilio Messaging Logs](https://www.twilio.com/docs/messaging/features/messaging-logs) · [WhatsApp Sandbox](https://www.twilio.com/docs/whatsapp/sandbox)
+
+### Local development
 
 ```bash
 # 1. Start PostgreSQL 16 (optional for local dev; tests fall back cleanly to isolated SQLite)
@@ -126,7 +154,10 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | `BACKGROUND_URL` | Link to Angad's background/bio included in the welcome SMS. |
 | `MOCK_LLM` / `LLM_PROVIDER` | `true` for offline deterministic mode; `false` with `openai` or `gemini` API keys. |
 | `VERIFY_TWILIO_SIGNATURE` | Set `true` in production with `TWILIO_AUTH_TOKEN`. |
-| `TWILIO_ACCOUNT_SID` / `TWILIO_FROM_NUMBER` | Optional; when set with `TWILIO_AUTH_TOKEN`, form submission sends proactive outbound REST SMS automatically. |
+| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` | Meta Cloud API credentials for sending WhatsApp replies via `graph.facebook.com/{WHATSAPP_GRAPH_API_VERSION}`. |
+| `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_APP_SECRET` | Webhook verification handshake and `X-Hub-Signature-256` validation. All four Meta values are required, or `/webhooks/whatsapp` returns `503`. |
+| `WHATSAPP_DISPLAY_NUMBER` | Optional E.164 test number; adds a WhatsApp button to `/chat`. |
+| `TWILIO_ACCOUNT_SID` | Enables automatic post-form replies with the auth token and signature verification. The signed inbound `To` supplies the SMS or WhatsApp sender. Web chat users can send `DONE` in their browser. |
 | `PHONE_HASH_SALT` / `PHONE_ENCRYPTION_KEY` | PIPEDA hashing salt and Fernet key for encrypted phone storage (never logged). |
 
 ### Docker Build

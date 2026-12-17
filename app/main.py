@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -27,6 +28,12 @@ from app.schemas import (
     SimulateResponse,
 )
 from app.web_forms import router as web_forms_router
+from app.whatsapp_cloud import (
+    parse_inbound_messages,
+    send_whatsapp_text,
+    verify_meta_signature,
+    verify_subscription,
+)
 
 logger = get_logger("angad_ai.api")
 
@@ -43,7 +50,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="Angad AI Services — SMS Intake & Quoting Engine",
     version="0.2.0",
-    description="Asynchronous Twilio SMS client intake, RAG use-case discovery, web forms, and deterministic quoting.",
+    description=(
+        "WhatsApp (Meta Cloud API), Twilio and web chat client intake, RAG use-case discovery, "
+        "web forms, and deterministic quoting."
+    ),
     lifespan=lifespan,
 )
 app.include_router(web_forms_router)
@@ -119,6 +129,7 @@ def twilio_webhook(
         message_sid=message_sid,
         tenant_id=tenant_id,
         settings=settings,
+        verified_twilio_to=form_params.get("To") if settings.verify_twilio_signature else None,
     )
 
     if result.deduplicated or not result.reply:
@@ -127,6 +138,68 @@ def twilio_webhook(
     twiml = MessagingResponse()
     twiml.message(result.reply)
     return Response(content=str(twiml), media_type="text/xml")
+
+
+async def _read_raw_body(request: Request) -> bytes:
+    """Read the exact POST bytes; Meta signs the raw payload, not the parsed JSON."""
+    return await request.body()
+
+
+@app.get("/webhooks/whatsapp")
+def whatsapp_webhook_verify(request: Request) -> Response:
+    """Meta webhook verification handshake (App Dashboard > WhatsApp > Configuration)."""
+    params = request.query_params
+    challenge = verify_subscription(
+        params.get("hub.mode"),
+        params.get("hub.verify_token"),
+        params.get("hub.challenge"),
+        get_settings(),
+    )
+    if challenge is None:
+        raise HTTPException(status_code=403, detail="WhatsApp webhook verification failed.")
+    return Response(content=challenge, media_type="text/plain")
+
+
+@app.post("/webhooks/whatsapp")
+def whatsapp_webhook(
+    request: Request,
+    raw_body: bytes = Depends(_read_raw_body),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Meta WhatsApp Cloud API webhook: same intake pipeline, replies sent via the Graph API."""
+    settings = get_settings()
+    if not settings.whatsapp_cloud_enabled:
+        raise HTTPException(status_code=503, detail="WhatsApp Cloud API channel is not configured.")
+
+    if not verify_meta_signature(
+        raw_body, request.headers.get("X-Hub-Signature-256", ""), settings.whatsapp_app_secret
+    ):
+        logger.warning(
+            "Rejected WhatsApp webhook due to signature mismatch",
+            extra={"workflow_step": "INGEST", "llm_called": False, "event": "whatsapp_signature_invalid"},
+        )
+        raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256.")
+
+    try:
+        payload = json.loads(raw_body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Webhook body is not valid JSON.") from exc
+
+    # Status callbacks (sent/delivered/read) carry no `messages` and are acknowledged with 200.
+    for inbound in parse_inbound_messages(payload, settings):
+        result = process_inbound_sms(
+            db=db,
+            phone=inbound.identity,
+            body=inbound.body,
+            message_sid=inbound.message_id,
+            settings=settings,
+            meta_recipient=inbound.recipient,
+        )
+        if result.deduplicated or not result.reply:
+            continue
+        send_whatsapp_text(inbound.recipient, result.reply, settings=settings)
+
+    return {"status": "ok"}
 
 
 @app.post("/dev/simulate", response_model=SimulateResponse)
@@ -142,6 +215,7 @@ def dev_simulate(
         body=payload.body,
         message_sid=message_sid,
         tenant_id=payload.tenant_id,
+        simulated=True,
     )
 
 

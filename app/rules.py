@@ -31,11 +31,15 @@ _PHONE_LOG_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}(?![A-Za-z0-9-])"
 )
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+BSUID_IDENTITY_PREFIX = "bsuid:"
 
 
 def normalize_phone(phone: str) -> str:
     """Normalize E.164 phone numbers, stripping optional WhatsApp channel prefixes."""
     raw = (phone or "").strip()
+    if raw.lower().startswith(BSUID_IDENTITY_PREFIX):
+        # WhatsApp business-scoped user IDs (users who hide their number) are opaque identifiers.
+        return raw
     if raw.lower().startswith("whatsapp:"):
         raw = raw[len("whatsapp:") :].strip()
     digits = re.sub(r"\D", "", raw)
@@ -52,6 +56,8 @@ def hash_phone(phone: str, salt: str) -> str:
 
 
 def mask_phone(phone: str) -> str:
+    if (phone or "").strip().lower().startswith(BSUID_IDENTITY_PREFIX):
+        return "wa-user"
     digits = re.sub(r"\D", "", phone or "")
     if len(digits) >= 4:
         return f"***-{digits[-4:]}"
@@ -74,10 +80,15 @@ def encrypt_phone(phone: str, settings: Optional[Settings] = None) -> str:
     raw = (phone or "").strip()
     prefix = "whatsapp:" if raw.lower().startswith("whatsapp:") else ""
     value = f"{prefix}{normalize_phone(raw)}"
-    return _get_fernet(settings).encrypt(value.encode("utf-8")).decode("utf-8")
+    return encrypt_twilio_address(value, settings)
 
 
-def decrypt_phone(token: str, settings: Optional[Settings] = None) -> Optional[str]:
+def encrypt_twilio_address(address: str, settings: Optional[Settings] = None) -> str:
+    """Preserve the exact signed Twilio address, including channel and any short code."""
+    return _get_fernet(settings).encrypt(address.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_phone(token: Optional[str], settings: Optional[Settings] = None) -> Optional[str]:
     if not token:
         return None
     try:
@@ -196,7 +207,7 @@ _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _MD_HEADING_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+")
 _MD_BULLET_RE = re.compile(r"(?m)^\s*[-*•]\s+")
 _MD_QUOTE_RE = re.compile(r"(?m)^\s*>\s+")
-_MD_BOLD_ITALIC_RE = re.compile(r"(\*\*|__|\*|`|~~)")
+_MD_BOLD_ITALIC_RE = re.compile(r"(\*\*|\*|`|~~)")
 _MD_UNDERLINE_EMPH_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
 
 
@@ -235,6 +246,7 @@ def format_sms(text: str, max_len: int = 160) -> str:
         return f"URLTOKEN{len(urls) - 1}END"
 
     cleaned = _URL_RE.sub(_hold_url, cleaned)
+    cleaned = cleaned.replace("__", "")
     cleaned = _MD_UNDERLINE_EMPH_RE.sub(r"\1", cleaned)
     cleaned = cleaned.replace("_", " ")
     for idx, url in enumerate(urls):

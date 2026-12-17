@@ -518,12 +518,32 @@ def process_conversation_turn(
 
     state = dict(conversation.collected_fields or {})
 
-    # TwiML "DONE" handoff delivery if proactive REST SMS wasn't sent on form submission
-    if not state.get("pending_sms_delivered", True) and state.get("pending_sms_prompt"):
-        if inbound_text.strip().upper() in {"DONE", "SUBMITTED", "READY", "NEXT"}:
-            prompt_sms = str(state["pending_sms_prompt"])
-            _save_state_fields(conversation, {"pending_sms_delivered": True})
-            db.commit()
+    # A queued or previously returned prompt can still fail to reach the handset.
+    replay_requested = inbound_text.strip().upper() in {"DONE", "SUBMITTED", "READY", "NEXT"}
+    if replay_requested and step in {"USE_CASE_SELECTION", "CLARIFYING"}:
+        prompt_sms = state.get("pending_sms_prompt")
+        if step == "CLARIFYING":
+            turns_completed = int(state.get("clarifying_turns") or 0)
+            questions = state.get("clarifying_questions") or []
+            if turns_completed:
+                # The exact follow-up question is recorded in the outbound history.
+                # STOP/START acknowledgements and replay requests have llm_called=False.
+                prompt_sms = db.scalar(
+                    select(Message.body)
+                    .where(
+                        Message.conversation_id == conversation.id,
+                        Message.direction == "OUTBOUND",
+                        Message.llm_called.is_(True),
+                    )
+                    .order_by(Message.created_at.desc())
+                    .limit(1)
+                ) or format_clarifying_sms(questions[turns_completed:])
+            elif conversation.client_type == "organization":
+                prompt_sms = format_clarifying_sms(questions, prefix="Confirmed! Quick sizing Q:")
+        if prompt_sms:
+            if not state.get("pending_sms_delivered"):
+                _save_state_fields(conversation, {"pending_sms_delivered": True})
+                db.commit()
             return EngineTurnResult(reply=format_sms_auto(prompt_sms), llm_called=False)
 
     # 7. USE_CASE_SELECTION (Organization path only) -> CLARIFYING

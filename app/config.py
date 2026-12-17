@@ -41,11 +41,18 @@ class Settings(BaseSettings):
 
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
-    twilio_from_number: str = ""
     verify_twilio_signature: bool = Field(
         default=False,
         validation_alias=AliasChoices("VERIFY_TWILIO_SIGNATURE", "TWILIO_VERIFY_SIGNATURE"),
     )
+
+    # Meta WhatsApp Cloud API (free test number; replies allowed in the 24h service window)
+    whatsapp_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_verify_token: str = ""
+    whatsapp_app_secret: str = ""
+    whatsapp_graph_api_version: str = "v27.0"
+    whatsapp_display_number: str = ""  # optional, e.g. +15551234567, powers the wa.me chat link
 
     phone_hash_salt: str = "angad-ai-dev-salt-change-me"
     phone_encryption_key: str = ""
@@ -64,9 +71,21 @@ class Settings(BaseSettings):
     @property
     def proactive_sms_enabled(self) -> bool:
         return bool(
-            self.twilio_account_sid.strip()
+            self.verify_twilio_signature
+            and self.twilio_account_sid.strip()
             and self.twilio_auth_token.strip()
-            and self.twilio_from_number.strip()
+        )
+
+    @property
+    def whatsapp_cloud_enabled(self) -> bool:
+        return all(
+            value.strip()
+            for value in (
+                self.whatsapp_access_token,
+                self.whatsapp_phone_number_id,
+                self.whatsapp_verify_token,
+                self.whatsapp_app_secret,
+            )
         )
 
 

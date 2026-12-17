@@ -5,17 +5,19 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import uuid
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
+from xml.etree import ElementTree
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from twilio.request_validator import RequestValidator
 
-from app.config import clear_settings_cache, normalize_database_url
+from app.config import clear_settings_cache, get_settings, normalize_database_url
 from app.db import (
     Conversation,
     Handoff,
@@ -34,10 +36,12 @@ from app.rag_analyzer import get_use_case_map
 from app.rules import (
     JSONLogFormatter,
     PIIRedactingFilter,
+    decrypt_phone,
     encrypt_phone,
     format_sms,
     format_sms_auto,
     has_markdown,
+    hash_phone,
     normalize_phone,
 )
 from app.schemas import SizingParameters
@@ -63,7 +67,6 @@ def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("BACKGROUND_URL", "https://angadai.example.com/about")
     monkeypatch.setenv("TWILIO_ACCOUNT_SID", "")
     monkeypatch.setenv("TWILIO_AUTH_TOKEN", "test-twilio-secret-token")
-    monkeypatch.setenv("TWILIO_FROM_NUMBER", "")
     clear_settings_cache()
 
     external_db = os.environ.get("TEST_DATABASE_URL")
@@ -365,54 +368,102 @@ def test_full_organization_end_to_end_flow(test_client: TestClient) -> None:
     assert any("Private" in item["item"] for item in q_json["tech_stack_breakdown"])
 
 
-def test_proactive_twilio_rest_sms_on_form_submit(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture()
+def twilio_rest(test_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    monkeypatch.setenv("VERIFY_TWILIO_SIGNATURE", "true")
     monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC_TEST_123")
-    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "AUTH_TEST_123")
-    monkeypatch.setenv("TWILIO_FROM_NUMBER", "+17375550199")
     clear_settings_cache()
+    client_class = MagicMock()
+    messages = client_class.return_value.messages
+    messages.create.return_value.sid = f"SM{uuid.uuid4().hex}"
+    monkeypatch.setattr("app.ingest.TwilioRestClient", client_class)
+    return messages
 
-    sent_calls: list[dict[str, str]] = []
 
-    class _FakeMessages:
-        def create(self, **kwargs):
-            sent_calls.append(kwargs)
-            m = MagicMock()
-            m.sid = f"SM_PROACTIVE_{uuid.uuid4().hex[:8]}"
-            return m
-
-    class _FakeTwilioClient:
-        def __init__(self, sid: str, token: str) -> None:
-            self.messages = _FakeMessages()
-
-    monkeypatch.setattr("app.ingest.TwilioRestClient", _FakeTwilioClient)
-
-    phone = "+14165550299"
-    test_client.post("/dev/simulate", json={"phone": phone, "body": "Hello"})
-    r2 = test_client.post("/dev/simulate", json={"phone": phone, "body": "Solo founder, 1 user"})
-    token = r2.json()["form_token"]
-
-    sub = test_client.post(
-        f"/req/individual/{token}",
-        json={
-            "name": "Sam",
-            "role": "Consultant",
-            "team_size": 1,
-            "bottlenecks": "Email triage and proposal drafting",
-            "daily_tools": ["Gmail", "Notion"],
-            "goal_30_day": "Save 5 hours a week",
-            "monthly_volume": "1500",
-            "timeline": "30 days",
-            "budget_band": "$2k-$5k",
-        },
+def _signed_webhook(client: TestClient, sender: str, to: str, body: str, sid: str):
+    settings = get_settings()
+    form = {"From": sender, "To": to, "Body": body, "MessageSid": sid}
+    signature = RequestValidator(settings.twilio_auth_token).compute_signature(
+        f"{settings.public_base_url}/webhooks/twilio", form
     )
+    response = client.post("/webhooks/twilio", data=form, headers={"X-Twilio-Signature": signature})
+    assert response.status_code == 200
+    return ElementTree.fromstring(response.content).findtext("Message")
+
+
+_INDIVIDUAL_PAYLOAD = {
+    "name": "Sam",
+    "role": "Consultant",
+    "team_size": 1,
+    "bottlenecks": "Email triage and proposal drafting",
+    "goal_30_day": "Save 5 hours a week",
+}
+
+
+@pytest.mark.parametrize("latest_channel", ["sms", "whatsapp"])
+def test_proactive_send_uses_latest_signed_route(
+    test_client: TestClient, twilio_rest: MagicMock, latest_channel: str
+) -> None:
+    sms = ("+14165550299", "+17375550199")
+    whatsapp = ("whatsapp:+14165550299", "whatsapp:+14155550123")
+    first, latest = (sms, whatsapp) if latest_channel == "whatsapp" else (whatsapp, sms)
+    first_sid = f"SM{uuid.uuid4().hex}"
+    assert "Angad AI Services" in _signed_webhook(test_client, *first, "Hello", first_sid)
+    reply = _signed_webhook(test_client, *latest, "Solo founder, 1 user", f"SM{uuid.uuid4().hex}")
+    form_path = re.search(r"/req/individual/[A-Za-z0-9_-]+", reply).group()
+    assert _signed_webhook(test_client, *first, "Hello", first_sid) is None
+
+    sub = test_client.post(form_path, json=_INDIVIDUAL_PAYLOAD)
     assert sub.status_code == 200
     assert sub.json()["proactive_sms_sent"] is True
-    assert len(sent_calls) == 1
-    assert sent_calls[0]["to"] == "+14165550299"
-    assert sent_calls[0]["from_"] == "+17375550199"
-    assert len(sent_calls[0]["body"]) <= 160
+    twilio_rest.create.assert_called_once_with(
+        to=latest[0], from_=latest[1], body=sub.json()["next_sms_preview"]
+    )
+
+
+def test_simulator_isolated_from_twilio(
+    test_client: TestClient, twilio_rest: MagicMock
+) -> None:
+    phone, sender, sid = "+14165550299", "+17375550199", f"SM{uuid.uuid4().hex}"
+    _signed_webhook(test_client, phone, sender, "Hi", sid)
+    start = test_client.post("/dev/simulate", json={"phone": phone, "body": "Hi", "message_sid": sid})
+    assert start.json()["deduplicated"] is False
+    reply = test_client.post("/dev/simulate", json={"phone": phone, "body": "Solo founder, 1 user"})
+    form_path = "/req/individual/" + reply.json()["form_token"]
+
+    real_reply = _signed_webhook(test_client, phone, sender, "Solo founder, 1 user", f"SM{uuid.uuid4().hex}")
+    assert "/req/individual/" in real_reply
+    assert form_path not in real_reply
+    assert test_client.post(form_path, json=_INDIVIDUAL_PAYLOAD).json()["proactive_sms_sent"] is False
+    twilio_rest.create.assert_not_called()
+
+
+def test_existing_form_recovers_route_on_next_signed_inbound(
+    test_client: TestClient, twilio_rest: MagicMock
+) -> None:
+    phone = "+14165550299"
+    token = uuid.uuid4().hex
+    settings = get_settings()
+    with get_session_factory()() as db:
+        # Older rows kept a recipient only, with no record of the original Twilio sender.
+        db.add(Conversation(
+            tenant_id=settings.default_tenant_id, phone_hash=hash_phone(phone, settings.phone_hash_salt),
+            phone_encrypted=encrypt_phone(phone), form_token=token, client_type="individual",
+            workflow_step="AWAITING_REQ_FORM",
+        ))
+        db.commit()
+
+    submitted = test_client.post(f"/req/individual/{token}", json=_INDIVIDUAL_PAYLOAD)
+    assert submitted.json()["proactive_sms_sent"] is False
+    twilio_rest.create.assert_not_called()
+    prompt = _signed_webhook(
+        test_client, f"whatsapp:{phone}", "whatsapp:+14155550123", "DONE", f"SM{uuid.uuid4().hex}"
+    )
+    assert prompt == submitted.json()["next_sms_preview"]
+    with get_session_factory()() as db:
+        conversation = db.scalar(select(Conversation).where(Conversation.form_token == token))
+        assert decrypt_phone(conversation.phone_encrypted) == f"whatsapp:{phone}"
+        assert decrypt_phone(conversation.twilio_from_encrypted) == "whatsapp:+14155550123"
 
 
 def test_deterministic_pricing_engine_exact_math() -> None:
@@ -538,12 +589,12 @@ def test_sms_markdown_stripping_and_length_caps() -> None:
 
     with_url = (
         "**Quote ready:** View your full breakdown at "
-        "https://api-production-7a272805.up.railway.app/quote/abc_123_token "
+        "https://api-production-7a272805.up.railway.app/quote/abc__123_token "
         + "details " * 45
     )
     long_sms = format_sms_auto(with_url)
     assert len(long_sms) <= 320
-    assert "https://api-production-7a272805.up.railway.app/quote/abc_123_token" in long_sms
+    assert "https://api-production-7a272805.up.railway.app/quote/abc__123_token" in long_sms
     assert not has_markdown(long_sms)
 
 
