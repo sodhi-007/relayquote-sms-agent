@@ -20,7 +20,6 @@ from app.db import Conversation, ensure_utc, get_db, init_db, utcnow
 from app.engine import ACTIVE_FOLLOWUP_STEPS, build_followup_nudge
 from app.ingest import process_inbound_sms, verify_twilio_signature
 from app.llm_client import close_http_client
-import app.notify  # noqa: F401  (registers the notify_owner job handler)
 from app.rules import get_logger
 from app.schemas import (
     FollowupItem,
@@ -208,6 +207,7 @@ def whatsapp_webhook(
             message_sid=inbound.message_id,
             settings=settings,
             meta_recipient=inbound.recipient,
+            media=inbound.media,
         )
         if result.deduplicated or not result.reply:
             continue

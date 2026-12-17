@@ -16,7 +16,7 @@ from twilio.rest import Client as TwilioRestClient
 from app.config import Settings, get_settings
 from app.db import Conversation, Handoff, Message, utcnow
 from app.engine import (
-    build_form_url,
+    build_intake_url,
     build_opt_in_resume_reply,
     build_quote_url,
     process_conversation_turn,
@@ -31,7 +31,7 @@ from app.rules import (
     hash_phone,
     mask_phone,
 )
-from app.schemas import SimulateResponse
+from app.schemas import InboundMedia, SimulateResponse
 from app.whatsapp_cloud import META_ROUTE_PREFIX, send_whatsapp_text
 
 logger = get_logger("angad_ai.ingest")
@@ -211,11 +211,7 @@ def _build_response(
     if handed_off and handoff_reason is None:
         handoff_reason = _latest_handoff_reason(db, conversation.id)
 
-    form_url = (
-        build_form_url(conversation.client_type or "individual", conversation.form_token, cfg)
-        if conversation.form_token
-        else None
-    )
+    form_url = build_intake_url(conversation.form_token, cfg) if conversation.form_token else None
     quote_url = build_quote_url(conversation.quote_token, cfg) if conversation.quote_token else None
 
     return SimulateResponse(
@@ -249,11 +245,13 @@ def process_inbound_sms(
     llm_client: Optional[LLMClient] = None,
     verified_twilio_to: Optional[str] = None,
     meta_recipient: Optional[str] = None,
+    media: Optional[InboundMedia] = None,
     simulated: bool = False,
 ) -> SimulateResponse:
     """Unified inbound pipeline shared by /webhooks/twilio, /webhooks/whatsapp and /dev/simulate.
 
     `meta_recipient` is the signature-verified WhatsApp Cloud API reply address (phone or BSUID).
+    `media` is a file or photo the user sent; `body` is then its caption (possibly empty).
     """
     started = time.perf_counter()
     cfg = settings or get_settings()
@@ -301,7 +299,7 @@ def process_inbound_sms(
         conversation_id=conversation.id,
         message_sid=sid,
         direction="INBOUND",
-        body=body,
+        body=body if media is None else f"[{media.kind}: {media.filename or media.mime_type}] {body}".strip(),
         llm_called=False,
     )
     db.add(inbound_msg)
@@ -454,6 +452,7 @@ def process_inbound_sms(
         db=db,
         conversation=conversation,
         inbound_text=body,
+        media=media,
         settings=cfg,
         llm_client=llm_client,
     )

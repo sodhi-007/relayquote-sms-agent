@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive terminal SMS simulator for Angad AI Services intake & quoting pipeline."""
+"""Interactive terminal chat simulator for the Angad AI Services intake flow."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ if str(REPO_ROOT) not in sys.path:
 
 def _print_banner(mode: str, phone: str, tenant_id: str) -> None:
     print("=" * 72)
-    print("  Angad AI Services — Interactive SMS Intake & Quoting Simulator")
+    print("  Angad AI Services — Interactive Intake Simulator")
     print(f"  Mode: {mode} | Phone: {phone} | Tenant: {tenant_id}")
     print("  Commands:")
-    print("    :submit       Submit a sample web requirements form for active form_token")
-    print("    :quote        Fetch JSON quote for active quote_token")
+    print("    :submit       Submit a sample intake form for the active form_token")
+    print("    :jobs         Run queued background jobs now (in-process mode only)")
     print("    :retry        Resend last MessageSid (test deduplication)")
     print("    :followups    Run POST /jobs/followups sweep")
     print("    :phone <num>  Switch simulated phone number")
@@ -36,12 +36,9 @@ def _render_response(data: dict[str, Any]) -> None:
     reply = data.get("reply") or ""
     step = data.get("workflow_step")
     consent = data.get("consent_status")
-    client_type = data.get("client_type")
     dedup = data.get("deduplicated")
     llm_called = data.get("llm_called")
     form_url = data.get("form_url")
-    quote_url = data.get("quote_url")
-    quote_ref = data.get("quote_ref")
     handoff_reason = data.get("handoff_reason")
 
     cap = 320 if ("http://" in reply or "https://" in reply) else 160
@@ -53,47 +50,25 @@ def _render_response(data: dict[str, Any]) -> None:
         print(f"\n[Angad AI] ({len(reply)}/{cap} chars): {reply}")
 
     meta = [f"step={step}", f"consent={consent}", f"llm_called={llm_called}"]
-    if client_type:
-        meta.append(f"client_type={client_type}")
-    if quote_ref:
-        meta.append(f"quote_ref={quote_ref}")
     if handoff_reason:
         meta.append(f"handoff_reason={handoff_reason}")
     print("  Status:", " | ".join(meta))
     if form_url:
         print(f"  Form URL:  {form_url}  (tip: type :submit to post a sample form)")
-    if quote_url:
-        print(f"  Quote URL: {quote_url}  (tip: type :quote to inspect JSON)")
     print()
 
 
-def _sample_payload(client_type: str) -> dict[str, Any]:
-    if client_type == "organization":
-        return {
-            "company_name": "Northstar Operations Inc.",
-            "industry": "Logistics & Distribution",
-            "total_headcount": 60,
-            "expected_ai_users": 35,
-            "target_departments": ["Customer Support", "Operations & Finance", "Sales & Lead Intake"],
-            "workflow_notes": "High support ticket volume, manual PDF invoice entry, and slow internal SOP search.",
-            "existing_tech_stack": "HubSpot, Zendesk, Postgres, Slack, AWS",
-            "compliance_needs": ["canada_residency", "pii_soc2"],
-            "hosting_preference": "cloud",
-            "monthly_volume": "25000",
-            "kb_size": "medium",
-            "kpis_timeline": "Cut ticket handling time by 40% within 60 days",
-        }
+def _sample_payload() -> dict[str, Any]:
     return {
-        "name": "Alex Rivera",
-        "role": "Founder",
-        "team_size": 3,
-        "bottlenecks": "Triaging Gmail inbox, summarizing PDF proposals, and following up with SMS leads.",
-        "daily_tools": ["Gmail", "Google Drive", "Notion", "HubSpot"],
-        "other_tools": "Twilio",
-        "goal_30_day": "Automate inbound lead qualification and document Q&A within 30 days.",
-        "monthly_volume": "2500",
-        "timeline": "30 days",
-        "budget_band": "$2k-$5k",
+        "business_name": "Northwind Bakery",
+        "business_description": "Two-location bakery and cafe with online pre-orders",
+        "workflows": "Custom cake orders over phone and email, weekly supplier ordering",
+        "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+        "team_size": 9,
+        "systems_used": "Gmail, Square, Google Sheets",
+        "monthly_volume": "About 600 orders a month",
+        "timeline": "6 weeks",
+        "specific_requests": "WhatsApp order-taking assistant\nDaily order summary emailed to the manager",
     }
 
 
@@ -121,6 +96,7 @@ def main() -> int:
     if args.in_process:
         from fastapi.testclient import TestClient
 
+        os.environ.setdefault("WORKER_ENABLED", "false")
         from app.db import configure_database, init_db
         from app.main import app
 
@@ -174,26 +150,21 @@ def main() -> int:
                 continue
             if cmd == ":submit":
                 token = last_response.get("form_token")
-                ctype = last_response.get("client_type") or "individual"
                 if not token:
-                    print("No active form_token yet. Send 'Hello' and your team size first.\n")
+                    print("No active form_token yet. Send 'Hello' first.\n")
                     continue
-                seg = "individual" if ctype == "individual" else "org"
-                resp = client.post(f"/req/{seg}/{token}", json=_sample_payload(ctype))
-                resp.raise_for_status()
-                print(f"\n[Form Submitted -> /req/{seg}/{token}]")
+                resp = client.post(f"/intake/{token}", json=_sample_payload())
+                print(f"\n[Intake submitted -> /intake/{token}] HTTP {resp.status_code}")
                 print(json.dumps(resp.json(), indent=2))
-                print("Tip: Now text DONE to receive your analysis/questions via TwiML!\n")
+                print("Tip: text DONE to see the latest reply, or :jobs to run the proposal job.\n")
                 continue
-            if cmd == ":quote":
-                qtoken = last_response.get("quote_token")
-                if not qtoken:
-                    print("No quote generated yet.\n")
+            if cmd == ":jobs":
+                if not args.in_process:
+                    print("The server's own worker runs jobs; :jobs only works with --in-process.\n")
                     continue
-                resp = client.get(f"/quote/{qtoken}.json")
-                resp.raise_for_status()
-                print(f"\n[Quote JSON -> /quote/{qtoken}.json]")
-                print(json.dumps(resp.json(), indent=2), "\n")
+                from app.worker import run_pending_jobs
+
+                print(f"\n[Jobs] ran {run_pending_jobs()} job(s). Text DONE to see the latest reply.\n")
                 continue
 
             payload = {

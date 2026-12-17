@@ -24,6 +24,8 @@ from app.config import clear_settings_cache, get_settings  # noqa: E402
 from app.db import (  # noqa: E402
     Conversation,
     Handoff,
+    IntakeDocument,
+    Job,
     Message,
     Quote,
     RequirementsSubmission,
@@ -34,6 +36,7 @@ from app.db import (  # noqa: E402
 )
 from app.llm_client import LLMClient  # noqa: E402
 from app.main import app  # noqa: E402
+from app.worker import run_pending_jobs  # noqa: E402
 from app.rules import (  # noqa: E402
     JSONLogFormatter,
     PIIRedactingFilter,
@@ -65,6 +68,9 @@ def _attach_log_capture() -> tuple[_EvalLogCapture, list[logging.Logger]]:
         logging.getLogger("angad_ai.engine"),
         logging.getLogger("angad_ai.web"),
         logging.getLogger("angad_ai.api"),
+        logging.getLogger("angad_ai.worker"),
+        logging.getLogger("angad_ai.notify"),
+        logging.getLogger("angad_ai.whatsapp"),
     ]
     for lg in loggers:
         lg.addHandler(capture)
@@ -83,6 +89,8 @@ def _setup_database(tmp_dir: Path) -> str:
             configure_database(candidate)
             init_db()
             with get_session_factory()() as db:
+                db.query(Job).delete()
+                db.query(IntakeDocument).delete()
                 db.query(Quote).delete()
                 db.query(RequirementsSubmission).delete()
                 db.query(Handoff).delete()
@@ -116,7 +124,6 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
     failures: list[str] = []
     transcript: list[dict[str, Any]] = []
     last_data: dict[str, Any] = {}
-    quote_data: dict[str, Any] = {}
     step_replies: list[str] = []
     conversation_id: str | None = None
     max_sms_len = 0
@@ -158,39 +165,50 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
                 if step.get("expect_empty_reply") and reply:
                     failures.append(f"Step {idx}: expected empty reply, got {reply!r}")
 
-            elif action == "submit_form":
+            elif action == "submit_intake":
                 token = last_data.get("form_token")
                 if not token:
-                    failures.append(f"Step {idx}: missing form_token before submit_form")
+                    failures.append(f"Step {idx}: missing form_token before submit_intake")
                     step_replies.append("")
                     continue
-                ctype = step["client_type"]
-                seg = "individual" if ctype == "individual" else "org"
-                get_resp = client.get(f"/req/{seg}/{token}")
+                if f"/intake/{token}" not in " ".join(step_replies):
+                    failures.append(f"Step {idx}: intake link was never sent to the client")
+                get_resp = client.get(f"/intake/{token}")
                 if get_resp.status_code != 200:
-                    failures.append(f"Step {idx}: GET /req/{seg}/{token} returned {get_resp.status_code}")
-                post_resp = client.post(f"/req/{seg}/{token}", json=step["payload"])
-                if post_resp.status_code != 200:
-                    failures.append(f"Step {idx}: POST /req/{seg}/{token} returned {post_resp.status_code} ({post_resp.text})")
-                else:
-                    pdata = post_resp.json()
-                    last_data["workflow_step"] = pdata["workflow_step"]
-                step_replies.append("")
-
-            elif action == "fetch_quote":
-                qtoken = last_data.get("quote_token")
-                if not qtoken:
-                    failures.append(f"Step {idx}: missing quote_token before fetch_quote")
+                    failures.append(f"Step {idx}: GET /intake/{token} returned {get_resp.status_code}")
+                post_resp = client.post(f"/intake/{token}", json=step["payload"])
+                expected_status = step.get("expect_status", 200)
+                if post_resp.status_code != expected_status:
+                    failures.append(
+                        f"Step {idx}: POST /intake/{token} returned {post_resp.status_code} ({post_resp.text})"
+                    )
                     step_replies.append("")
                     continue
-                h_resp = client.get(f"/quote/{qtoken}")
-                if h_resp.status_code != 200:
-                    failures.append(f"Step {idx}: GET /quote/{qtoken} returned {h_resp.status_code}")
-                j_resp = client.get(f"/quote/{qtoken}.json")
-                if j_resp.status_code != 200:
-                    failures.append(f"Step {idx}: GET /quote/{qtoken}.json returned {j_resp.status_code}")
-                else:
-                    quote_data = j_resp.json()
+                pdata = post_resp.json()
+                if "workflow_step" in pdata:
+                    last_data["workflow_step"] = pdata["workflow_step"]
+                reply = pdata.get("reply_preview") or ""
+                last_data["reply"] = reply
+                step_replies.append(reply)
+                max_sms_len = max(max_sms_len, len(reply))
+                transcript.append({"user": "[intake form submitted]", "reply": reply, "step": pdata.get("workflow_step")})
+                _check_sms_limits(reply, idx, failures)
+
+            elif action == "run_jobs":
+                ran = run_pending_jobs(limit=step.get("limit", 100))
+                if "expect_ran" in step and ran != step["expect_ran"]:
+                    failures.append(f"Step {idx}: expected {step['expect_ran']} job(s) to run, got {ran}")
+                with get_session_factory()() as db:
+                    conv = db.get(Conversation, uuid.UUID(conversation_id)) if conversation_id else None
+                    if conv:
+                        last_data["workflow_step"] = conv.workflow_step
+                        last_data["handed_off"] = conv.workflow_step == "HANDED_OFF"
+                        handoff = db.scalar(
+                            select(Handoff)
+                            .where(Handoff.conversation_id == conv.id)
+                            .order_by(Handoff.created_at.desc())
+                        )
+                        last_data["handoff_reason"] = handoff.reason if handoff else None
                 step_replies.append("")
 
             elif action == "twilio":
@@ -276,20 +294,12 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
             failures.append(
                 f"Expected consent_status={assertions['consent_status']}, got {last_data.get('consent_status')}"
             )
-        if "client_type" in assertions and last_data.get("client_type") != assertions["client_type"]:
-            failures.append(
-                f"Expected client_type={assertions['client_type']}, got {last_data.get('client_type')}"
-            )
         if "handed_off" in assertions and last_data.get("handed_off") != assertions["handed_off"]:
             failures.append(f"Expected handed_off={assertions['handed_off']}, got {last_data.get('handed_off')}")
         if "handoff_reason" in assertions and last_data.get("handoff_reason") != assertions["handoff_reason"]:
             failures.append(
                 f"Expected handoff_reason={assertions['handoff_reason']}, got {last_data.get('handoff_reason')}"
             )
-        if "quote_present" in assertions:
-            has_q = bool(last_data.get("quote_token"))
-            if has_q != assertions["quote_present"]:
-                failures.append(f"Expected quote_present={assertions['quote_present']}, got {has_q}")
         if "last_llm_called" in assertions and last_data.get("llm_called") != assertions["last_llm_called"]:
             failures.append(f"Expected last llm_called={assertions['last_llm_called']}, got {last_data.get('llm_called')}")
         if "reply_contains" in assertions:
@@ -302,15 +312,31 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
                 if step_i >= len(step_replies) or val.lower() not in step_replies[step_i].lower():
                     failures.append(f"Expected step {step_i} reply to contain {val!r}, got {step_replies[step_i:step_i+1]!r}")
 
-        if "quote_retainer_usd" in assertions:
-            if quote_data.get("monthly_retainer_usd") != assertions["quote_retainer_usd"]:
-                failures.append(
-                    f"Expected quote retainer {assertions['quote_retainer_usd']}, got {quote_data.get('monthly_retainer_usd')}"
+        if "intake_documents" in assertions and conversation_id:
+            with get_session_factory()() as db:
+                docs = db.scalars(
+                    select(IntakeDocument).where(IntakeDocument.conversation_id == uuid.UUID(conversation_id))
+                ).all()
+                if len(docs) != assertions["intake_documents"]:
+                    failures.append(f"Expected {assertions['intake_documents']} intake documents, got {len(docs)}")
+                if docs and "specific_requests" in assertions:
+                    latest = max(docs, key=lambda d: d.received_at)
+                    got = len((latest.intake_record or {}).get("specific_requests") or [])
+                    if got != assertions["specific_requests"]:
+                        failures.append(f"Expected {assertions['specific_requests']} specific requests, got {got}")
+
+        if "jobs_queued" in assertions and conversation_id:
+            with get_session_factory()() as db:
+                kinds = sorted(
+                    j.kind
+                    for j in db.scalars(
+                        select(Job).where(
+                            Job.conversation_id == uuid.UUID(conversation_id), Job.status == "queued"
+                        )
+                    ).all()
                 )
-        if "quote_hosting_mode" in assertions:
-            got_hm = (quote_data.get("sizing_params") or {}).get("hosting_mode")
-            if got_hm != assertions["quote_hosting_mode"]:
-                failures.append(f"Expected hosting_mode={assertions['quote_hosting_mode']}, got {got_hm}")
+                if kinds != sorted(assertions["jobs_queued"]):
+                    failures.append(f"Expected queued jobs {assertions['jobs_queued']}, got {kinds}")
 
         if "expected_message_count" in assertions and conversation_id:
             with get_session_factory()() as db:
@@ -330,7 +356,7 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
 
         if assertions.get("check_markdown_stripper"):
             s1 = format_sms_auto("**Bold** *italic* - bullet " + "word " * 40)
-            s2 = format_sms_auto("**Link:** https://example.com/quote/abc " + "word " * 55)
+            s2 = format_sms_auto("**Link:** https://example.com/intake/abc " + "word " * 55)
             if len(s1) > 160 or has_markdown(s1) or len(s2) > 320 or has_markdown(s2):
                 failures.append("format_sms_auto failed cap or Markdown stripping check")
 
@@ -401,8 +427,11 @@ def write_report(results: list[dict[str, Any]], db_label: str, mock_llm: bool) -
 
 
 def main() -> int:
+    # Jobs are run explicitly by the "run_jobs" action so results are deterministic.
+    os.environ["WORKER_ENABLED"] = "false"
+    for key in ("SMTP_HOST", "OWNER_EMAIL", "JOBS_API_KEY", "DEV_API_KEY", "DEMO_CHAT_ENABLED"):
+        os.environ.pop(key, None)
     os.environ.setdefault("PUBLIC_BASE_URL", "https://angadai.up.railway.app")
-    os.environ.setdefault("BACKGROUND_URL", "https://angadai.example.com/about")
     clear_settings_cache()
     settings = get_settings()
     cases = json.loads(CASES_PATH.read_text(encoding="utf-8"))

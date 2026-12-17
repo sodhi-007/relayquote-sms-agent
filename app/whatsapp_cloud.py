@@ -17,7 +17,9 @@ import httpx
 
 from app.config import Settings, get_settings
 from app.llm_client import get_http_client
+from app.intake_docs import MAX_FILE_BYTES, UnsupportedDocument
 from app.rules import BSUID_IDENTITY_PREFIX, get_logger, normalize_phone
+from app.schemas import InboundMedia
 
 logger = get_logger("angad_ai.whatsapp")
 
@@ -35,7 +37,12 @@ class InboundWhatsAppMessage:
     message_id: str
     identity: str  # conversation key: "+15145550199" or "bsuid:US.1349..."
     recipient: str  # reply address: "+15145550199" (Graph `to`) or "US.1349..." (Graph `recipient`)
-    body: str
+    body: str  # typed text, button title, or a file's caption ("" when a file has none)
+    media: Optional[InboundMedia] = None
+
+
+class MediaUnavailable(Exception):
+    """Meta no longer has the file (expired or invalid media ID). Retrying won't help."""
 
 
 def verify_meta_signature(raw_body: bytes, signature_header: str, app_secret: str) -> bool:
@@ -68,6 +75,23 @@ def _safe_message_id(raw_id: str) -> str:
     if len(raw_id) <= _MAX_MESSAGE_ID_CHARS:
         return raw_id
     return f"WA-{hashlib.sha256(raw_id.encode('utf-8')).hexdigest()}"
+
+
+def _message_media(message: dict[str, Any]) -> Optional[InboundMedia]:
+    """Files and photos are read later by a background job; only Meta's media ID is kept here."""
+    kind = message.get("type")
+    if kind not in {"document", "image"}:
+        return None
+    info = message.get(kind) or {}
+    media_id = str(info.get("id") or "").strip()
+    if not media_id:
+        return None
+    return InboundMedia(
+        kind=kind,
+        media_id=media_id[:200],
+        mime_type=str(info.get("mime_type") or "")[:200],
+        filename=str(info.get("filename") or "")[:240],
+    )
 
 
 def _message_text(message: dict[str, Any]) -> Optional[str]:
@@ -114,8 +138,12 @@ def parse_inbound_messages(
             for message in value.get("messages") or []:
                 if not isinstance(message, dict) or not message.get("id"):
                     continue
+                media = _message_media(message)
                 body = _message_text(message)
-                if body is None or not body.strip():
+                if media is not None:
+                    caption = (message.get(media.kind) or {}).get("caption")
+                    body = str(caption or "")
+                elif body is None or not body.strip():
                     logger.info(
                         "Ignored unsupported WhatsApp message type",
                         extra={
@@ -145,7 +173,8 @@ def parse_inbound_messages(
                         message_id=_safe_message_id(str(message["id"])),
                         identity=identity,
                         recipient=recipient,
-                        body=body,
+                        body=body or "",
+                        media=media,
                     )
                 )
     return parsed
@@ -210,3 +239,40 @@ def send_whatsapp_text(
     except (ValueError, AttributeError, IndexError):
         wamid = ""
     return _safe_message_id(wamid) if wamid else f"WA-OUT-{uuid.uuid4().hex}"
+
+
+def _graph_headers(cfg: Settings) -> dict[str, str]:
+    return {"Authorization": f"Bearer {cfg.whatsapp_access_token.strip()}"}
+
+
+def download_media(media_id: str, settings: Optional[Settings] = None) -> tuple[bytes, str]:
+    """Fetch a file a user sent. Returns (bytes, mime_type).
+
+    Raises MediaUnavailable when Meta rejects the media ID (retrying won't help),
+    UnsupportedDocument('too_large') for files over 10 MB, and httpx errors for transient
+    network or server problems so the worker retries.
+    """
+    cfg = settings or get_settings()
+    if not media_id:
+        raise MediaUnavailable("empty media id")
+    client = get_http_client()
+    meta_url = f"{GRAPH_BASE_URL}/{cfg.whatsapp_graph_api_version.strip()}/{media_id}"
+    info_resp = client.get(meta_url, headers=_graph_headers(cfg), timeout=15.0)
+    if 400 <= info_resp.status_code < 500:
+        raise MediaUnavailable(f"media lookup http={info_resp.status_code}")
+    info_resp.raise_for_status()
+    info = info_resp.json()
+    if int(info.get("file_size") or 0) > MAX_FILE_BYTES:
+        raise UnsupportedDocument("too_large")
+    file_url = str(info.get("url") or "")
+    if not file_url.startswith("https://"):
+        raise MediaUnavailable("no download url")
+
+    file_resp = client.get(file_url, headers=_graph_headers(cfg), timeout=30.0)
+    if 400 <= file_resp.status_code < 500:
+        raise MediaUnavailable(f"media download http={file_resp.status_code}")
+    file_resp.raise_for_status()
+    data = file_resp.content
+    if len(data) > MAX_FILE_BYTES:
+        raise UnsupportedDocument("too_large")
+    return data, str(info.get("mime_type") or file_resp.headers.get("content-type") or "")

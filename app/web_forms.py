@@ -1,22 +1,27 @@
-"""Mobile-friendly HTML web forms (/req/individual/{token}, /req/org/{token}) & Quote views (/quote/{token})."""
+"""Web pages: live chat demo (/chat), business intake form (/intake/{token}), intake template
+download, and legacy quote views (/quote/{token})."""
 
 from __future__ import annotations
 
 import html
 import re
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import Conversation, Quote, get_db
-from app.engine import handle_form_submission
+from app.engine import apply_intake
 from app.ingest import send_proactive_sms
+from app.intake import FIELD_LABELS, REQUIRED_INTAKE_FIELDS, extracted_from_form
+from app.intake_docs import XLSX_MIME
 from app.rules import get_logger
-from app.schemas import IndividualRequirementsInput, OrgRequirementsInput, QuoteDetailResponse
+from app.schemas import IntakeFormInput, QuoteDetailResponse
 
 logger = get_logger("angad_ai.web")
 router = APIRouter(tags=["web-forms"])
@@ -26,7 +31,7 @@ _CHAT_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>Angad AI Services — Live Intake &amp; Quoting Agent</title>
+  <title>Angad AI Services — Live Onboarding Agent</title>
   <style>
     :root { color-scheme: light; }
     * { box-sizing: border-box; }
@@ -108,7 +113,7 @@ _CHAT_HTML = r"""<!doctype html>
     <header>
       <div>
         <h1>Angad AI Services</h1>
-        <div class="sub">Live AI Enablement Intake, RAG Discovery &amp; Deterministic Quoting</div>
+        <div class="sub">Live client onboarding demo: intake, then a tailored AI proposal</div>
       </div>
       <div class="hdr-right">
         <span id="stepBadge" class="badge">INITIAL_CONTACT</span>
@@ -175,13 +180,18 @@ _CHAT_HTML = r"""<!doctype html>
     }
 
     function renderChips(step) {
+      const sampleIntake = [
+        "Business description: 3-location family dental clinic in Toronto",
+        "Workflows: booking appointments and answering patient questions on WhatsApp",
+        "Pain points: front desk misses calls and retypes insurance forms",
+        "Team size: 12",
+        "Tools: Gmail, Dentrix, Google Sheets",
+        "Specific request: patient data must stay in Canada",
+      ].join("\n");
       const presets = {
         INITIAL_CONTACT: ["Hello"],
-        CLASSIFYING: ["Individual, 3 users", "Organization, 50 users", "Speak with Angad"],
-        AWAITING_REQ_FORM: ["DONE", "Remind me of the form link"],
-        USE_CASE_SELECTION: ["1, 2", "ALL", "Speak with Angad"],
-        CLARIFYING: ["3000 messages/mo, 2 integrations, cloud hosting, 30 days", "25000/mo, 4 integrations, private LLM + Canada residency, 60 days"],
-        QUOTED: ["Speak with Angad", "STOP"],
+        AWAITING_INTAKE: [sampleIntake, "DONE", "Speak with Angad"],
+        DRAFTING: ["DONE", "Speak with Angad"],
         HANDED_OFF: ["STOP", "START"],
       };
       const list = presets[step] || ["Hello", "DONE", "STOP"];
@@ -190,7 +200,7 @@ _CHAT_HTML = r"""<!doctype html>
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "chip";
-        btn.textContent = label;
+        btn.textContent = label.length > 40 ? "Send sample business details" : label;
         btn.onclick = () => sendMessage(label);
         chipsEl.appendChild(btn);
       });
@@ -296,6 +306,9 @@ _BASE_STYLE = """
   td.num, th.num { text-align: right; white-space: nowrap; }
   .pill { display: inline-block; background: #eef2ff; color: #3730a3; padding: 3px 10px;
           border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
+  .opt { color: #6b7280; font-weight: 400; }
+  .error { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b;
+           padding: 12px; border-radius: 10px; margin: 10px 0; }
   .notice { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46;
             padding: 14px; border-radius: 10px; margin-top: 14px; }
 </style>
@@ -312,18 +325,28 @@ def _page(title: str, body_html: str) -> HTMLResponse:
     return HTMLResponse(content=doc)
 
 
-def _form_reply_instructions(prompt: str, queued: bool) -> str:
-    if queued:
-        return (
-            f"Your {prompt} is queued for delivery. "
-            "If it doesn't arrive, reply DONE in the conversation where you started to receive it."
-        )
-    return f"Reply DONE in the conversation where you started to receive your {prompt}."
+_FORM_STEPS = frozenset({"INITIAL_CONTACT", "AWAITING_INTAKE"})
+_TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "knowledge_base" / "intake_template.xlsx"
+_TEXTAREA_FIELDS = frozenset({"business_description", "workflows", "pain_points", "specific_requests"})
+_REQUIRED_FORM_FIELDS = frozenset(REQUIRED_INTAKE_FIELDS)
+_PLACEHOLDERS: dict[str, str] = {
+    "business_name": "Maple Dental Clinic",
+    "business_description": "e.g. A 3-location dental clinic in Toronto serving families",
+    "workflows": "e.g. Booking appointments, answering patient questions, insurance paperwork",
+    "pain_points": "e.g. Front desk misses calls; staff retype insurance forms by hand",
+    "team_size": "12",
+    "systems_used": "e.g. Gmail, Dentrix, Google Sheets, WhatsApp",
+    "monthly_volume": "e.g. 1,500 patient messages and 300 insurance forms a month",
+    "compliance": "e.g. Patient data must stay in Canada",
+    "timeline": "e.g. Live within 6 weeks",
+    "budget": "e.g. $5k-$10k to start",
+    "specific_requests": "One per line, e.g.\nWhatsApp booking assistant\nMust work with Dentrix",
+}
 
 
-def _lookup_conversation_by_form_token(db: Session, token: str, expected_type: str) -> Conversation:
+def _lookup_conversation_by_token(db: Session, token: str) -> Conversation:
     conv = db.scalar(select(Conversation).where(Conversation.form_token == token))
-    if conv is None or (conv.client_type and conv.client_type != expected_type):
+    if conv is None:
         raise HTTPException(status_code=404, detail="Intake form link is invalid or expired.")
     return conv
 
@@ -334,243 +357,130 @@ async def _parse_submission_body(request: Request) -> tuple[dict[str, Any], bool
     wants_json = "application/json" in content_type or "application/json" in (
         request.headers.get("accept") or ""
     ).lower()
-
     if "application/json" in content_type:
-        data = await request.json()
-        return dict(data), True
-
+        data = dict(await request.json())
+        for key in ("systems_used", "specific_requests"):
+            if isinstance(data.get(key), list):  # accept lists from API callers
+                sep = ", " if key == "systems_used" else "\n"
+                data[key] = sep.join(str(v) for v in data[key])
+        return data, True
     form = await request.form()
-    parsed: dict[str, Any] = {}
-    multi_fields = {"daily_tools", "target_departments", "compliance_needs"}
-    for key in form.keys():
-        if key in multi_fields:
-            parsed[key] = [str(v) for v in form.getlist(key) if str(v).strip()]
-        else:
-            parsed[key] = str(form.get(key) or "").strip()
-    return parsed, wants_json
+    return {key: str(form.get(key) or "").strip() for key in form.keys()}, wants_json
 
 
-@router.get("/req/individual/{token}", response_class=HTMLResponse)
-def get_individual_form(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
-    _lookup_conversation_by_form_token(db, token, "individual")
-    tools = ["Gmail", "Google Drive", "Notion", "Slack", "CRM (HubSpot/Pipedrive)", "PDFs & Docs", "Spreadsheets", "Calendar"]
-    tool_checks = "".join(
-        f"<label><input type='checkbox' name='daily_tools' value='{html.escape(t)}'/> {html.escape(t)}</label>"
-        for t in tools
-    )
+def _form_field(name: str, label: str, value: str = "") -> str:
+    required = name in _REQUIRED_FORM_FIELDS
+    attrs = f"id='{name}' name='{name}'" + (" required" if required else "")
+    placeholder = html.escape(_PLACEHOLDERS.get(name, ""), quote=True)
+    marker = "" if required else " <span class='opt'>(optional)</span>"
+    if name in _TEXTAREA_FIELDS:
+        control = f"<textarea {attrs} placeholder='{placeholder}'>{html.escape(value)}</textarea>"
+    else:
+        kind = "number' min='1" if name == "team_size" else "text"
+        control = f"<input type='{kind}' {attrs} placeholder='{placeholder}' value='{html.escape(value, quote=True)}'/>"
+    return f"<label for='{name}'>{html.escape(label)}{marker}</label>{control}"
+
+
+def _intake_form_page(token: str, values: Optional[dict[str, Any]] = None, error: str = "") -> HTMLResponse:
+    values = values or {}
+    fields = [(name, label) for name, label in FIELD_LABELS.items()]
+    fields.append(("specific_requests", "Anything specific you need?"))
+    inputs = "".join(_form_field(name, label, str(values.get(name, "") or "")) for name, label in fields)
+    error_html = f"<div class='error'>{html.escape(error)}</div>" if error else ""
     body = f"""
-    <span class='pill'>Angad AI Services · Individual / Small Team (&le;10 Users)</span>
-    <h1>AI Enablement Requirements</h1>
-    <p class='sub'>Takes ~2 minutes. We'll match tailored AI use cases and send your itemized quote in your chat.</p>
-    <form method='post' action='/req/individual/{html.escape(token)}'>
-      <label for='name'>Your Name</label>
-      <input id='name' name='name' type='text' required placeholder='Alex Rivera'/>
-
-      <label for='role'>Your Role</label>
-      <input id='role' name='role' type='text' required placeholder='Founder, Consultant, Operations Lead'/>
-
-      <label for='team_size'>Team Size (1-10)</label>
-      <input id='team_size' name='team_size' type='number' min='1' max='10' value='1' required/>
-
-      <label for='bottlenecks'>Top 2-3 Repetitive Bottlenecks</label>
-      <textarea id='bottlenecks' name='bottlenecks' required placeholder='e.g. Triaging inbound emails, pulling data from PDF invoices, following up with leads'></textarea>
-
-      <label>Current Daily Tools &amp; Data Sources</label>
-      <div class='checks'>{tool_checks}</div>
-
-      <label for='other_tools'>Other Tools (optional)</label>
-      <input id='other_tools' name='other_tools' type='text' placeholder='e.g. Stripe, Airtable, WhatsApp'/>
-
-      <label for='goal_30_day'>30-Day Goal</label>
-      <textarea id='goal_30_day' name='goal_30_day' required placeholder='What does a clear win look like 30 days from now?'></textarea>
-
-      <label for='monthly_volume'>Estimated Monthly Volume (messages / docs / queries)</label>
-      <input id='monthly_volume' name='monthly_volume' type='text' value='2000' required placeholder='e.g. 2000'/>
-
-      <label for='timeline'>Target Timeline</label>
-      <input id='timeline' name='timeline' type='text' value='30 days' required placeholder='e.g. 2-4 weeks'/>
-
-      <label for='budget_band'>Target Budget Band (USD)</label>
-      <select id='budget_band' name='budget_band'>
-        <option value='$2k-$5k'>$2,000 - $5,000</option>
-        <option value='$5k-$10k'>$5,000 - $10,000</option>
-        <option value='$10k+'>$10,000+</option>
-      </select>
-
-      <button type='submit'>Submit Requirements</button>
+    <span class='pill'>Angad AI Services</span>
+    <h1>Tell us about your business</h1>
+    <p class='sub'>About 5 minutes. You'll get a tailored AI proposal in your chat within 30 minutes,
+    and every specific request you list here will be answered in it.</p>
+    {error_html}
+    <form method='post' action='/intake/{html.escape(token)}'>
+      {inputs}
+      <button type='submit'>Send my details</button>
     </form>
     """
-    return _page("Angad AI Services — Individual Intake", body)
+    return _page("Angad AI Services — Business Intake", body)
 
 
-@router.post("/req/individual/{token}")
-async def submit_individual_form(
-    token: str,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    conv = _lookup_conversation_by_form_token(db, token, "individual")
+def _already_received_page() -> HTMLResponse:
+    body = """
+    <span class='pill'>Angad AI Services</span>
+    <h1>We already have your details</h1>
+    <p class='sub'>Your proposal is on its way. Check the chat where you started, and reply there with anything you'd like to add.</p>
+    """
+    return _page("Angad AI Services — Details Received", body)
+
+
+@router.get("/intake/{token}", response_class=HTMLResponse)
+def get_intake_form(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
+    conv = _lookup_conversation_by_token(db, token)
+    if conv.workflow_step not in _FORM_STEPS:
+        return _already_received_page()
+    return _intake_form_page(token)
+
+
+@router.post("/intake/{token}")
+async def submit_intake_form(token: str, request: Request, db: Session = Depends(get_db)):
+    conv = _lookup_conversation_by_token(db, token)
     raw, wants_json = await _parse_submission_body(request)
+    if conv.workflow_step not in _FORM_STEPS:
+        if wants_json:
+            return JSONResponse({"status": "already_received", "workflow_step": conv.workflow_step}, status_code=409)
+        return _already_received_page()
     try:
-        validated = IndividualRequirementsInput.model_validate(raw)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        validated = IntakeFormInput.model_validate(raw)
+    except ValidationError as exc:
+        if wants_json:
+            raise HTTPException(status_code=422, detail=exc.errors(include_url=False, include_context=False)) from exc
+        missing = sorted({FIELD_LABELS.get(str(err["loc"][0]), str(err["loc"][0])) for err in exc.errors()})
+        return _intake_form_page(token, raw, "Please complete: " + "; ".join(missing))
 
     settings = get_settings()
-    submission, next_sms = handle_form_submission(
-        db=db,
-        conversation=conv,
-        client_type="individual",
-        payload=validated.model_dump(),
+    reply = apply_intake(
+        db,
+        conv,
+        extracted=extracted_from_form(validated),
+        source="form",
+        request_source="form",
         settings=settings,
     )
-    proactive_sent = send_proactive_sms(db, conv, next_sms, settings=settings)
-    instructions = _form_reply_instructions("sizing question", proactive_sent)
+    proactive_sent = send_proactive_sms(db, conv, reply, settings=settings)
 
     if wants_json:
         return JSONResponse(
             {
                 "status": "submitted",
-                "submission_id": str(submission.id),
                 "workflow_step": conv.workflow_step,
                 "proactive_sms_sent": proactive_sent,
-                "reply_instructions": instructions,
-                "next_sms_preview": next_sms,
-                "selected_use_case_ids": conv.collected_fields.get("selected_use_case_ids", []),
+                "reply_preview": reply,
             }
         )
-
-    body = f"""
-    <span class='pill'>Submission Received</span>
-    <h1>Thanks, {html.escape(validated.name)}!</h1>
-    <p class='sub'>Angad AI Services analyzed your workflow bottlenecks and prepared your next step.</p>
-    <div class='notice'>{instructions}</div>
-    """
-    return _page("Requirements Submitted — Angad AI Services", body)
-
-
-@router.get("/req/org/{token}", response_class=HTMLResponse)
-def get_org_form(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
-    _lookup_conversation_by_form_token(db, token, "organization")
-    depts = [
-        "Sales & Lead Intake",
-        "Customer Support",
-        "Operations & Finance",
-        "Engineering & DevOps",
-        "Legal & Compliance",
-        "Executive & BI",
-    ]
-    dept_checks = "".join(
-        f"<label><input type='checkbox' name='target_departments' value='{html.escape(d)}'/> {html.escape(d)}</label>"
-        for d in depts
-    )
-    comp_opts = [
-        ("canada_residency", "Canadian Data Residency"),
-        ("pii_soc2", "PII Redaction / SOC2 Audit"),
-        ("private_llm", "Private / VPC LLM"),
-    ]
-    comp_checks = "".join(
-        f"<label><input type='checkbox' name='compliance_needs' value='{val}'/> {label}</label>"
-        for val, label in comp_opts
+    note = (
+        "We've sent a confirmation to your chat."
+        if proactive_sent
+        else "Go back to the chat where you started; reply DONE there if you don't see a confirmation."
     )
     body = f"""
-    <span class='pill'>Angad AI Services · Organization (&gt;10 Users)</span>
-    <h1>Organization AI Enablement Intake</h1>
-    <p class='sub'>Share your stack, workflows, and compliance needs. We'll shortlist high-ROI AI use cases for your confirmation in your chat.</p>
-    <form method='post' action='/req/org/{html.escape(token)}'>
-      <label for='company_name'>Company Name</label>
-      <input id='company_name' name='company_name' type='text' required placeholder='Northstar Logistics Inc.'/>
-
-      <label for='industry'>Industry</label>
-      <input id='industry' name='industry' type='text' required placeholder='Financial Services, Healthcare, SaaS, Logistics'/>
-
-      <label for='total_headcount'>Total Headcount</label>
-      <input id='total_headcount' name='total_headcount' type='number' min='11' value='50' required/>
-
-      <label for='expected_ai_users'>Expected AI User Count (&gt;10)</label>
-      <input id='expected_ai_users' name='expected_ai_users' type='number' min='11' value='25' required/>
-
-      <label>Target Departments / Workflows</label>
-      <div class='checks'>{dept_checks}</div>
-
-      <label for='workflow_notes'>Workflow Details &amp; Pain Points</label>
-      <textarea id='workflow_notes' name='workflow_notes' required placeholder='Describe key bottlenecks, manual handoffs, or document/support load'></textarea>
-
-      <label for='existing_tech_stack'>Existing Tech Stack (CRM, ERP, Cloud, DB, Messaging)</label>
-      <input id='existing_tech_stack' name='existing_tech_stack' type='text' required placeholder='Salesforce, Postgres, Slack, Zendesk, AWS'/>
-
-      <label>Data &amp; Compliance Needs</label>
-      <div class='checks'>{comp_checks}</div>
-
-      <label for='hosting_preference'>LLM Hosting Preference</label>
-      <select id='hosting_preference' name='hosting_preference'>
-        <option value='cloud'>Standard Cloud LLM APIs (OpenAI / Gemini)</option>
-        <option value='private_llm'>Private / Dedicated VPC LLM Hosting</option>
-      </select>
-
-      <label for='monthly_volume'>Estimated Monthly Volume (queries / messages / docs)</label>
-      <input id='monthly_volume' name='monthly_volume' type='text' value='20000' required/>
-
-      <label for='kb_size'>Knowledge-Base Size</label>
-      <select id='kb_size' name='kb_size'>
-        <option value='small'>Small (&lt; 500 docs)</option>
-        <option value='medium' selected>Medium (500 - 10,000 docs)</option>
-        <option value='large'>Large (10,000+ docs)</option>
-      </select>
-
-      <label for='kpis_timeline'>Success KPIs &amp; Rollout Timeline</label>
-      <textarea id='kpis_timeline' name='kpis_timeline' required placeholder='e.g. Cut ticket response time 50% within 60 days'></textarea>
-
-      <button type='submit'>Submit Organization Intake</button>
-    </form>
+    <span class='pill'>Details received</span>
+    <h1>Thank you!</h1>
+    <p class='sub'>Your tailored AI proposal will arrive in your chat within 30 minutes.</p>
+    <div class='notice'>{note}</div>
     """
-    return _page("Angad AI Services — Organization Intake", body)
+    return _page("Details Received — Angad AI Services", body)
 
 
-@router.post("/req/org/{token}")
-async def submit_org_form(
-    token: str,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    conv = _lookup_conversation_by_form_token(db, token, "organization")
-    raw, wants_json = await _parse_submission_body(request)
-    try:
-        validated = OrgRequirementsInput.model_validate(raw)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+@router.get("/req/{segment}/{token}")
+def legacy_form_link(segment: str, token: str) -> RedirectResponse:
+    """Links sent by the earlier flow open the new intake form."""
+    return RedirectResponse(url=f"/intake/{token}", status_code=307)
 
-    settings = get_settings()
-    submission, next_sms = handle_form_submission(
-        db=db,
-        conversation=conv,
-        client_type="organization",
-        payload=validated.model_dump(),
-        settings=settings,
+
+@router.get("/static/intake-template.xlsx")
+def intake_template() -> FileResponse:
+    return FileResponse(
+        _TEMPLATE_PATH,
+        media_type=XLSX_MIME,
+        filename="Angad-AI-Services-intake-template.xlsx",
     )
-    proactive_sent = send_proactive_sms(db, conv, next_sms, settings=settings)
-    instructions = _form_reply_instructions("numbered shortlist of use cases", proactive_sent)
-
-    if wants_json:
-        return JSONResponse(
-            {
-                "status": "submitted",
-                "submission_id": str(submission.id),
-                "workflow_step": conv.workflow_step,
-                "proactive_sms_sent": proactive_sent,
-                "reply_instructions": instructions,
-                "next_sms_preview": next_sms,
-                "selected_use_case_ids": conv.collected_fields.get("selected_use_case_ids", []),
-            }
-        )
-
-    body = f"""
-    <span class='pill'>Organization Intake Received</span>
-    <h1>Thanks, {html.escape(validated.company_name)}!</h1>
-    <p class='sub'>We matched your stack and priorities against our AI Enablement catalog.</p>
-    <div class='notice'>{instructions}</div>
-    """
-    return _page("Organization Intake Submitted — Angad AI Services", body)
 
 
 def _quote_to_detail(quote: Quote) -> QuoteDetailResponse:

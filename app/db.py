@@ -271,6 +271,35 @@ class Job(Base):
     __table_args__ = (Index("ix_jobs_status_run_after", "status", "run_after"),)
 
 
+
+class IntakeDocument(Base):
+    """One intake submission (form, WhatsApp file or chat text) and the merged record after it.
+
+    Raw file bytes are never stored: only the extracted text (capped) and the structured record.
+    """
+
+    __tablename__ = "intake_documents"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    source: Mapped[str] = mapped_column(String(32), nullable=False)  # form | whatsapp_file | text
+    mime_type: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    extracted_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    intake_record: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    missing_fields: Mapped[list[str]] = mapped_column(JSONBType, nullable=False, default=list)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
 _engine: Optional[Engine] = None
 _session_factory: Optional[sessionmaker[Session]] = None
 

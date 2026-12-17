@@ -3,7 +3,6 @@
 import hashlib
 import hmac
 import json
-import re
 import uuid
 from typing import Optional
 from unittest.mock import MagicMock
@@ -14,10 +13,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.config import clear_settings_cache
-from app.db import Conversation, Message, get_session_factory
+from app.db import Conversation, IntakeDocument, Job, Message, get_session_factory
 from app.rules import decrypt_phone
 from app.whatsapp_cloud import META_ROUTE_PREFIX
-from test_pipeline import _INDIVIDUAL_PAYLOAD, test_client
+from app.worker import run_pending_jobs
+from test_pipeline import _INTAKE_PAYLOAD, _intake_path, test_client
 
 APP_SECRET = "test-meta-app-secret"
 VERIFY_TOKEN = "test-meta-verify-token"
@@ -56,6 +56,8 @@ def _payload(
     wamid: Optional[str] = None,
     kind: str = "text",
     number_id: str = PHONE_NUMBER_ID,
+    mime_type: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    filename: str = "intake.xlsx",
 ) -> dict:
     message: dict = {"id": wamid or f"wamid.IN{uuid.uuid4().hex}", "timestamp": "1764540000", "type": kind}
     if phone:
@@ -66,6 +68,10 @@ def _payload(
         message["text"] = {"body": body}
     elif kind == "interactive":
         message["interactive"] = {"type": "button_reply", "button_reply": {"id": "b1", "title": body}}
+    elif kind == "document":
+        message["document"] = {"id": "media-doc-1", "mime_type": mime_type, "filename": filename}
+        if body:
+            message["document"]["caption"] = body
     else:
         message[kind] = {"id": "media-1", "mime_type": "image/jpeg"}
     contact = {"profile": {"name": "Test User"}}
@@ -164,15 +170,15 @@ def test_text_message_gets_reply_and_retries_are_deduplicated(
     assert sent["to"] == USER_E164
     assert "recipient" not in sent
     assert "Angad AI Services" in sent["text"]["body"]
-    assert sent["text"]["preview_url"] is True  # welcome message carries the background URL
+    assert sent["text"]["preview_url"] is True  # the greeting carries the form and template links
 
 
-def test_status_callbacks_foreign_numbers_and_media_are_ignored(
+def test_status_callbacks_foreign_numbers_and_stickers_are_ignored(
     test_client: TestClient, graph: MagicMock
 ) -> None:
     assert _deliver(test_client, _status_payload()).status_code == 200
     assert _deliver(test_client, _payload("Hello", number_id="999")).status_code == 200
-    assert _deliver(test_client, _payload(kind="image")).status_code == 200
+    assert _deliver(test_client, _payload(kind="sticker")).status_code == 200
     graph.assert_not_called()
 
 
@@ -206,16 +212,14 @@ def test_stop_is_confirmed_then_conversation_goes_silent(
 
 def test_form_followup_is_pushed_over_whatsapp(test_client: TestClient, graph: MagicMock) -> None:
     _deliver(test_client, _payload("Hello"))
-    _deliver(test_client, _payload("3 users"))
-    link_reply = _sent(graph)[-1]["text"]["body"]
-    form_path = re.search(r"/req/individual/[\w-]+", link_reply).group()
+    form_path = _intake_path(_sent(graph)[-1]["text"]["body"])
 
-    submitted = test_client.post(form_path, json=_INDIVIDUAL_PAYLOAD)
+    submitted = test_client.post(form_path, json=_INTAKE_PAYLOAD)
     assert submitted.status_code == 200
     assert submitted.json()["proactive_sms_sent"] is True
     followup = _sent(graph)[-1]
     assert followup["to"] == USER_E164
-    assert followup["text"]["body"] == submitted.json()["next_sms_preview"]
+    assert followup["text"]["body"] == submitted.json()["reply_preview"]
 
     with get_session_factory()() as db:
         conversation = db.scalar(select(Conversation))
@@ -227,21 +231,191 @@ def test_rejected_send_keeps_webhook_healthy_and_falls_back_to_done(
     test_client: TestClient, graph: MagicMock
 ) -> None:
     _deliver(test_client, _payload("Hello"))
-    _deliver(test_client, _payload("3 users"))
-    form_path = re.search(r"/req/individual/[\w-]+", _sent(graph)[-1]["text"]["body"]).group()
+    form_path = _intake_path(_sent(graph)[-1]["text"]["body"])
 
     graph.side_effect = lambda url, **_: httpx.Response(
         400,
         json={"error": {"code": 131030, "message": "Recipient phone number not in allowed list"}},
         request=httpx.Request("POST", url),
     )
-    submitted = test_client.post(form_path, json=_INDIVIDUAL_PAYLOAD)
+    submitted = test_client.post(form_path, json=_INTAKE_PAYLOAD)
     assert submitted.json()["proactive_sms_sent"] is False
-    assert "DONE" in submitted.json()["reply_instructions"]
 
     graph.side_effect = None
     graph.return_value = httpx.Response(
         200, json={"messages": [{"id": "wamid.OUT-replay"}]}, request=httpx.Request("POST", "https://x")
     )
     assert _deliver(test_client, _payload("DONE")).status_code == 200
-    assert _sent(graph)[-1]["text"]["body"] == submitted.json()["next_sms_preview"]
+    assert _sent(graph)[-1]["text"]["body"] == submitted.json()["reply_preview"]
+
+
+# --- intake files sent over WhatsApp ---------------------------------------------------------
+
+
+def _filled_template(answers: dict[str, str]) -> bytes:
+    """The real downloadable template, filled in column B like a client would."""
+    import io
+
+    from openpyxl import load_workbook
+
+    from app.web_forms import _TEMPLATE_PATH
+
+    wb = load_workbook(_TEMPLATE_PATH)
+    ws = wb["Intake"]
+    for row in ws.iter_rows(min_row=5):
+        label = str(row[0].value or "")
+        for prefix, answer in answers.items():
+            if label.startswith(prefix):
+                row[1].value = answer
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+_TEMPLATE_ANSWERS = {
+    "What does your business do?": "Property management company with 400 rental units in Calgary",
+    "Which workflows": "Tenant maintenance requests and lease renewals",
+    "Biggest pain points": "Requests arrive by text, email and phone and get lost",
+    "Team size": "15",
+    "Tools and systems": "Buildium, Outlook, WhatsApp",
+    "Specific request 1": "Tenants report issues on WhatsApp with photos",
+    "Specific request 2": "Weekly summary email to owners",
+}
+
+
+def test_filled_template_file_completes_intake(
+    test_client: TestClient, graph: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _filled_template(_TEMPLATE_ANSWERS)
+    downloads: list[str] = []
+
+    def fake_download(media_id: str, settings=None):
+        downloads.append(media_id)
+        return data, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    monkeypatch.setattr("app.whatsapp_cloud.download_media", fake_download)
+    _deliver(test_client, _payload("Hello"))
+    assert _deliver(test_client, _payload("Here you go", kind="document")).status_code == 200
+    assert "reading it now" in _sent(graph)[-1]["text"]["body"]  # webhook answers before reading
+
+    with get_session_factory()() as db:
+        job = db.scalars(select(Job)).one()
+        assert job.kind == "read_intake_file" and job.payload["media_id"] == "media-doc-1"
+        inbound = db.scalars(select(Message).where(Message.direction == "INBOUND")).all()[-1]
+        assert inbound.body.startswith("[document: intake.xlsx]")
+
+    assert run_pending_jobs(limit=1) == 1  # reads the file and queues the proposal job
+    assert downloads == ["media-doc-1"]
+    assert "within 30 minutes" in _sent(graph)[-1]["text"]["body"]
+    with get_session_factory()() as db:
+        conversation = db.scalar(select(Conversation))
+        assert conversation.workflow_step == "DRAFTING"
+        doc = db.scalars(select(IntakeDocument)).one()
+        assert doc.source == "whatsapp_file" and doc.sha256 and doc.missing_fields == []
+        assert doc.intake_record["team_size"] == 15
+        assert [r["text"] for r in doc.intake_record["specific_requests"]] == [
+            "Tenants report issues on WhatsApp with photos",
+            "Weekly summary email to owners",
+        ]
+        assert all(r["source"] == "document" for r in doc.intake_record["specific_requests"])
+
+    assert run_pending_jobs() == 1  # Phase 1 placeholder: the proposal job hands off to Angad
+    assert "Angad will send it to you personally" in _sent(graph)[-1]["text"]["body"]
+
+
+def test_incomplete_template_asks_for_the_rest(
+    test_client: TestClient, graph: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = {k: v for k, v in _TEMPLATE_ANSWERS.items() if k not in {"Team size", "Tools and systems"}}
+    monkeypatch.setattr(
+        "app.whatsapp_cloud.download_media",
+        lambda media_id, settings=None: (_filled_template(answers), ""),
+    )
+    _deliver(test_client, _payload("Hello"))
+    _deliver(test_client, _payload(kind="document"))
+    run_pending_jobs()
+    assert "your team size and the tools and systems you use" in _sent(graph)[-1]["text"]["body"]
+
+    _deliver(test_client, _payload("Team size: 15\nTools: Buildium, Outlook"))
+    assert "within 30 minutes" in _sent(graph)[-1]["text"]["body"]
+
+
+@pytest.mark.parametrize(
+    "kind,mime_type,filename,expected",
+    [
+        ("image", "image/jpeg", "", "can't read photos"),
+        ("document", "application/zip", "intake.zip", "only read Excel, Word, PDF"),
+    ],
+)
+def test_photos_and_unsupported_files_get_a_helpful_reply(
+    test_client: TestClient, graph: MagicMock, kind: str, mime_type: str, filename: str, expected: str
+) -> None:
+    _deliver(test_client, _payload("Hello"))
+    _deliver(test_client, _payload(kind=kind, mime_type=mime_type, filename=filename))
+    reply = _sent(graph)[-1]["text"]["body"]
+    assert expected in reply and "/intake/" in reply
+    with get_session_factory()() as db:
+        assert db.scalars(select(Job)).all() == []
+
+
+def test_expired_media_and_unreadable_files_are_explained(
+    test_client: TestClient, graph: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.whatsapp_cloud import MediaUnavailable
+
+    def gone(media_id: str, settings=None):
+        raise MediaUnavailable("expired")
+
+    monkeypatch.setattr("app.whatsapp_cloud.download_media", gone)
+    _deliver(test_client, _payload("Hello"))
+    _deliver(test_client, _payload(kind="document"))
+    run_pending_jobs()
+    assert "couldn't open that file" in _sent(graph)[-1]["text"]["body"]
+
+    monkeypatch.setattr(
+        "app.whatsapp_cloud.download_media",
+        lambda media_id, settings=None: (b"not really a spreadsheet", ""),
+    )
+    _deliver(test_client, _payload(kind="document"))
+    run_pending_jobs()
+    assert "couldn't open that file" in _sent(graph)[-1]["text"]["body"]
+    with get_session_factory()() as db:
+        assert db.scalar(select(Conversation)).workflow_step == "AWAITING_INTAKE"
+
+
+def test_download_media_fetches_url_then_file_with_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import get_settings
+    from app.intake_docs import UnsupportedDocument
+    from app.whatsapp_cloud import MediaUnavailable, download_media
+
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "EAAtest-token")
+    clear_settings_cache()
+    calls: list[tuple[str, dict]] = []
+    responses: dict[str, httpx.Response] = {}
+
+    def fake_get(url: str, **kwargs):
+        calls.append((url, kwargs["headers"]))
+        return responses[url]
+
+    http = MagicMock()
+    http.get.side_effect = fake_get
+    monkeypatch.setattr("app.whatsapp_cloud.get_http_client", lambda: http)
+    lookup = "https://graph.facebook.com/v27.0/MEDIA1"
+    file_url = "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=MEDIA1"
+    req = httpx.Request("GET", lookup)
+    responses[lookup] = httpx.Response(200, json={"url": file_url, "mime_type": "application/pdf", "file_size": 3}, request=req)
+    responses[file_url] = httpx.Response(200, content=b"PDF", request=req)
+
+    assert download_media("MEDIA1", get_settings()) == (b"PDF", "application/pdf")
+    assert [c[0] for c in calls] == [lookup, file_url]
+    assert all(c[1]["Authorization"] == "Bearer EAAtest-token" for c in calls)
+
+    responses[lookup] = httpx.Response(200, json={"url": file_url, "file_size": 11 * 1024 * 1024}, request=req)
+    with pytest.raises(UnsupportedDocument):
+        download_media("MEDIA1", get_settings())
+    responses[lookup] = httpx.Response(404, json={"error": {"code": 100}}, request=req)
+    with pytest.raises(MediaUnavailable):
+        download_media("MEDIA1", get_settings())
+    responses[lookup] = httpx.Response(503, request=req)
+    with pytest.raises(httpx.HTTPStatusError):  # transient: the worker retries
+        download_media("MEDIA1", get_settings())

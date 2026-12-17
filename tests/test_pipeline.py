@@ -21,6 +21,7 @@ from app.config import clear_settings_cache, get_settings, normalize_database_ur
 from app.db import (
     Conversation,
     Handoff,
+    IntakeDocument,
     Job,
     Message,
     Quote,
@@ -39,13 +40,13 @@ from app.rules import (
     PIIRedactingFilter,
     decrypt_phone,
     encrypt_phone,
-    format_sms,
     format_sms_auto,
     has_markdown,
     hash_phone,
     normalize_phone,
 )
 from app.schemas import SizingParameters
+from app.worker import run_pending_jobs
 
 
 class _LogCaptureHandler(logging.Handler):
@@ -81,6 +82,7 @@ def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if external_db:
         with get_session_factory()() as session:
             session.query(Job).delete()
+            session.query(IntakeDocument).delete()
             session.query(Quote).delete()
             session.query(RequirementsSubmission).delete()
             session.query(Handoff).delete()
@@ -185,7 +187,7 @@ def test_casl_stop_zero_llm_and_start_resume(test_client: TestClient) -> None:
 
     r1 = test_client.post("/dev/simulate", json={"phone": phone, "body": "Hello"})
     assert r1.status_code == 200
-    assert r1.json()["workflow_step"] == "CLASSIFYING"
+    assert r1.json()["workflow_step"] == "AWAITING_INTAKE"
 
     r2 = test_client.post("/dev/simulate", json={"phone": phone, "body": "   stop  "})
     d2 = r2.json()
@@ -206,168 +208,164 @@ def test_casl_stop_zero_llm_and_start_resume(test_client: TestClient) -> None:
     d4 = r4.json()
     assert d4["consent_status"] == "OPTED_IN"
     assert d4["llm_called"] is False
-    assert len(d4["reply"]) <= 160
+    assert len(d4["reply"]) <= 320 and "/intake/" in d4["reply"]  # resumes with the intake links
 
 
-def test_full_individual_end_to_end_flow(test_client: TestClient) -> None:
+_INTAKE_PAYLOAD = {
+    "business_name": "Maple Dental",
+    "business_description": "Three-location family dental clinic in Toronto",
+    "workflows": "Appointment booking and answering patient questions",
+    "pain_points": "Front desk misses calls and retypes insurance forms",
+    "team_size": 12,
+    "systems_used": "Gmail, Dentrix, Google Sheets",
+    "specific_requests": "WhatsApp booking assistant\n- Patient data must stay in Canada",
+}
+
+
+def _intake_path(reply: str) -> str:
+    return re.search(r"/intake/[\w-]+", reply).group()
+
+
+def test_form_intake_queues_proposal_then_falls_back_to_angad(test_client: TestClient) -> None:
     phone = "+14165550201"
 
-    # 1. INITIAL_CONTACT -> CLASSIFYING
-    t1 = test_client.post("/dev/simulate", json={"phone": phone, "body": "Hello"})
-    d1 = t1.json()
-    assert d1["workflow_step"] == "CLASSIFYING"
-    assert "Angad AI Services" in d1["reply"]
-    assert "https://angadai.example.com/about" in d1["reply"]
-    assert "<=10" in d1["reply"]
-    assert len(d1["reply"]) <= 320
+    hello = test_client.post("/dev/simulate", json={"phone": phone, "body": "Hello"}).json()
+    assert hello["workflow_step"] == "AWAITING_INTAKE"
+    assert hello["llm_called"] is False
+    token = hello["form_token"]
+    assert f"/intake/{token}" in hello["reply"]
+    assert "/static/intake-template.xlsx" in hello["reply"]
+    assert len(hello["reply"]) <= 320 and not has_markdown(hello["reply"])
 
-    # 2. CLASSIFYING -> AWAITING_REQ_FORM (<=10 users -> individual)
-    t2 = test_client.post("/dev/simulate", json={"phone": phone, "body": "Individual, team of 3 users"})
-    d2 = t2.json()
-    assert d2["workflow_step"] == "AWAITING_REQ_FORM"
-    assert d2["client_type"] == "individual"
-    assert d2["form_token"] is not None
-    assert f"/req/individual/{d2['form_token']}" in d2["reply"]
-    assert len(d2["reply"]) <= 320
+    page = test_client.get(f"/intake/{token}")
+    assert page.status_code == 200
+    assert "Which workflows do you want to improve?" in page.text
+    assert "Anything specific you need?" in page.text
 
-    # 3. GET individual HTML form
-    form_get = test_client.get(f"/req/individual/{d2['form_token']}")
-    assert form_get.status_code == 200
-    assert "Individual / Small Team" in form_get.text
+    # Browser POST with a required field missing re-renders the form with the values kept
+    partial = {k: str(v) for k, v in _INTAKE_PAYLOAD.items() if k != "pain_points"}
+    retry = test_client.post(f"/intake/{token}", data=partial)
+    assert retry.status_code == 200
+    assert "Please complete" in retry.text and "Biggest pain points" in retry.text
+    assert "Maple Dental" in retry.text
 
-    # 4. POST individual requirements form (browser form-urlencoded)
-    form_post = test_client.post(
-        f"/req/individual/{d2['form_token']}",
-        data={
-            "name": "Alex Rivera",
-            "role": "Founder",
-            "team_size": "3",
-            "bottlenecks": "Slow Gmail triage, manual PDF invoice extraction, and missed SMS leads.",
-            "daily_tools": ["Gmail", "Google Drive", "Notion", "PDFs & Docs"],
-            "other_tools": "HubSpot",
-            "goal_30_day": "Automate lead intake and internal PDF Q&A within 30 days.",
-            "monthly_volume": "2500",
-            "timeline": "30 days",
-            "budget_band": "$2k-$5k",
-        },
-    )
-    assert form_post.status_code == 200
-    assert "DONE" in form_post.text
+    done = test_client.post(f"/intake/{token}", data={k: str(v) for k, v in _INTAKE_PAYLOAD.items()})
+    assert done.status_code == 200
+    assert "within 30 minutes" in done.text
+    assert test_client.get(f"/intake/{token}").text.count("We already have your details") == 1
+    again = test_client.post(f"/intake/{token}", json=_INTAKE_PAYLOAD)
+    assert again.status_code == 409
 
-    # 5. Text DONE -> delivers clarifying question(s) via TwiML
-    t3 = test_client.post("/dev/simulate", json={"phone": phone, "body": "DONE"})
-    d3 = t3.json()
-    assert d3["workflow_step"] == "CLARIFYING"
-    assert d3["llm_called"] is False
-    assert len(d3["reply"]) <= 160
-    assert not has_markdown(d3["reply"])
+    with get_session_factory()() as db:
+        conv = db.scalar(select(Conversation).where(Conversation.form_token == token))
+        assert conv.workflow_step == "DRAFTING"
+        doc = db.scalars(select(IntakeDocument)).one()
+        assert doc.source == "form" and doc.missing_fields == []
+        requests = [(r["id"], r["text"]) for r in doc.intake_record["specific_requests"]]
+        assert requests == [("R1", "WhatsApp booking assistant"), ("R2", "Patient data must stay in Canada")]
+        assert doc.intake_record["systems_used"] == ["Gmail", "Dentrix", "Google Sheets"]
+        job = db.scalars(select(Job)).one()
+        assert job.kind == "draft_proposal" and job.status == "queued"
+        assert 24 <= (job.deadline_at.replace(tzinfo=None) - job.created_at.replace(tzinfo=None)).total_seconds() / 60 <= 26
 
-    # 6. Answer clarifying question -> deterministic pricing -> QUOTED
-    t4 = test_client.post(
-        "/dev/simulate",
-        json={
-            "phone": phone,
-            "body": "About 3000 messages per month, Gmail and HubSpot (2 integrations), standard cloud hosting, 30 days.",
-        },
-    )
-    d4 = t4.json()
-    assert d4["workflow_step"] == "QUOTED"
-    assert d4["quote_token"] is not None
-    assert d4["quote_ref"] is not None and d4["quote_ref"].startswith("AAS-IND-")
-    assert f"/quote/{d4['quote_token']}" in d4["reply"]
-    assert "Additional use cases proposed" in d4["reply"]
-    assert len(d4["reply"]) <= 320
-    assert not has_markdown(d4["reply"])
+    # DONE replays the confirmation; other messages are kept for the proposal agent
+    replay = test_client.post("/dev/simulate", json={"phone": phone, "body": "DONE"}).json()
+    assert "within 30 minutes" in replay["reply"]
+    note = test_client.post("/dev/simulate", json={"phone": phone, "body": "Also we use Slack"}).json()
+    assert note["workflow_step"] == "DRAFTING" and note["llm_called"] is False
 
-    # 7. Verify HTML & JSON quote endpoints
-    q_html = test_client.get(f"/quote/{d4['quote_token']}")
-    assert q_html.status_code == 200
-    assert d4["quote_ref"] in q_html.text
-    assert "Additional use cases proposed" in q_html.text
-
-    q_json = test_client.get(f"/quote/{d4['quote_token']}.json")
-    assert q_json.status_code == 200
-    qd = q_json.json()
-    assert qd["client_type"] == "individual"
-    assert qd["additional_use_cases_heading"] == "Additional use cases proposed"
-    assert qd["monthly_tech_low_usd"] <= qd["monthly_tech_est_usd"] <= qd["monthly_tech_high_usd"]
-    assert qd["onetime_build_usd"] > 0
-    assert qd["monthly_retainer_usd"] == 350
+    # Phase 1: the proposal agent isn't built yet, so the job hands the client to Angad
+    assert run_pending_jobs() == 1
+    with get_session_factory()() as db:
+        conv = db.scalar(select(Conversation).where(Conversation.form_token == token))
+        assert conv.workflow_step == "HANDED_OFF"
+        assert conv.collected_fields["intake_notes"] == ["Also we use Slack"]
+        handoff = db.scalars(select(Handoff)).one()
+        assert handoff.reason == "PROPOSAL_FAILOVER"
+        assert "R2. Patient data must stay in Canada" in handoff.summary
+        assert "Also we use Slack" in handoff.summary
+    after = test_client.post("/dev/simulate", json={"phone": phone, "body": "Any update?"}).json()
+    assert after["handed_off"] is True and "Angad" in after["reply"]
 
 
-def test_full_organization_end_to_end_flow(test_client: TestClient) -> None:
+def test_chat_text_intake_asks_only_for_missing_fields(test_client: TestClient) -> None:
     phone = "+14165550202"
+    test_client.post("/dev/simulate", json={"phone": phone, "body": "Hi"})
 
-    # 1. INITIAL_CONTACT -> CLASSIFYING
-    t1 = test_client.post("/dev/simulate", json={"phone": phone, "body": "Hi there"})
-    assert t1.json()["workflow_step"] == "CLASSIFYING"
+    short = test_client.post("/dev/simulate", json={"phone": phone, "body": "What do you need from me?"}).json()
+    assert short["llm_called"] is False
+    assert "/intake/" in short["reply"]
 
-    # 2. CLASSIFYING -> AWAITING_REQ_FORM (>10 users -> organization)
-    t2 = test_client.post("/dev/simulate", json={"phone": phone, "body": "Business owner, 45 employees"})
-    d2 = t2.json()
-    assert d2["workflow_step"] == "AWAITING_REQ_FORM"
-    assert d2["client_type"] == "organization"
-    assert f"/req/org/{d2['form_token']}" in d2["reply"]
-
-    # 3. GET & POST org form (JSON mode)
-    assert test_client.get(f"/req/org/{d2['form_token']}").status_code == 200
-    post_resp = test_client.post(
-        f"/req/org/{d2['form_token']}",
-        json={
-            "company_name": "Maple Financial Corp",
-            "industry": "Financial Services",
-            "total_headcount": 45,
-            "expected_ai_users": 30,
-            "target_departments": ["Customer Support", "Legal & Compliance", "Operations & Finance"],
-            "workflow_notes": "Need compliance policy Q&A with SOC2/Canada residency, support ticket triage, and invoice OCR.",
-            "existing_tech_stack": "Salesforce, Zendesk, Postgres, Slack",
-            "compliance_needs": ["canada_residency", "pii_soc2"],
-            "hosting_preference": "cloud",
-            "monthly_volume": "20000",
-            "kb_size": "large",
-            "kpis_timeline": "Reduce support SLA by 40% in 60 days",
-        },
-    )
-    assert post_resp.status_code == 200
-    assert post_resp.json()["workflow_step"] == "USE_CASE_SELECTION"
-
-    # 4. Text DONE -> receives numbered Selected Use Cases shortlist (<=160 chars)
-    t3 = test_client.post("/dev/simulate", json={"phone": phone, "body": "DONE"})
-    d3 = t3.json()
-    assert d3["workflow_step"] == "USE_CASE_SELECTION"
-    assert "Selected Use Cases:" in d3["reply"]
-    assert "1)" in d3["reply"]
-    assert len(d3["reply"]) <= 160
-
-    # 5. Confirm use cases 1 and 2 -> 2nd LLM pass -> CLARIFYING
-    t4 = test_client.post("/dev/simulate", json={"phone": phone, "body": "1, 2"})
-    d4 = t4.json()
-    assert d4["workflow_step"] == "CLARIFYING"
-    assert d4["llm_called"] is True
-    assert len(d4["collected_fields"]["confirmed_use_case_ids"]) == 2
-    assert len(d4["reply"]) <= 160
-
-    # 6. Answer sizing clarification -> deterministic pricing -> QUOTED
-    t5 = test_client.post(
+    first = test_client.post(
         "/dev/simulate",
         json={
             "phone": phone,
-            "body": "Expecting 25000 queries/month, 4 integrations, private LLM with Canada residency and SOC2, 60 days.",
+            "body": (
+                "What does your business do: We sell handmade furniture online and ship from Montreal\n"
+                "Workflows: answering order status questions and writing product descriptions\n"
+                "Request: a chatbot on our Shopify store"
+            ),
         },
-    )
-    d5 = t5.json()
-    assert d5["workflow_step"] == "QUOTED"
-    assert d5["quote_ref"].startswith("AAS-ORG-")
-    assert "Additional use cases to explore" in d5["reply"]
-    assert f"/quote/{d5['quote_token']}" in d5["reply"]
-    assert len(d5["reply"]) <= 320
+    ).json()
+    assert first["workflow_step"] == "AWAITING_INTAKE" and first["llm_called"] is True
+    assert "your biggest pain points, your team size and the tools and systems you use" in first["reply"]
+    assert first["collected_fields"]["intake_missing"] == ["pain_points", "team_size", "systems_used"]
 
-    q_json = test_client.get(f"/quote/{d5['quote_token']}.json").json()
-    assert q_json["client_type"] == "organization"
-    assert q_json["additional_use_cases_heading"] == "Additional use cases to explore"
-    assert q_json["sizing_params"]["hosting_mode"] == "private_llm"
-    assert q_json["monthly_retainer_usd"] == 1250
-    assert any("Private" in item["item"] for item in q_json["tech_stack_breakdown"])
+    second = test_client.post(
+        "/dev/simulate",
+        json={"phone": phone, "body": "Pain points: slow replies\nTeam size: 6\nTools: Shopify, Gmail"},
+    ).json()
+    assert second["workflow_step"] == "DRAFTING"
+    assert "within 30 minutes" in second["reply"]
+
+    with get_session_factory()() as db:
+        docs = db.scalars(select(IntakeDocument).order_by(IntakeDocument.received_at)).all()
+        assert [d.source for d in docs] == ["text", "text"]
+        final = docs[-1].intake_record
+        assert final["team_size"] == 6 and final["systems_used"] == ["Shopify", "Gmail"]
+        assert final["specific_requests"][0] == {"id": "R1", "text": "a chatbot on our Shopify store", "source": "message"}
+        assert db.get(Conversation, uuid.UUID(second["conversation_id"])).collected_fields["intake_notes"] == [
+            "What do you need from me?"
+        ]
+
+
+def test_detailed_first_message_is_used_as_intake(test_client: TestClient) -> None:
+    body = (
+        "Hello! What does your business do: We run a busy accounting firm in Ottawa serving small "
+        "businesses and freelancers with bookkeeping and tax filing every year\n"
+        "Workflows: client onboarding\nPain points: chasing documents\nTeam size: 9\nTools: QuickBooks, Outlook"
+    )
+    first = test_client.post("/dev/simulate", json={"phone": "+14165550203", "body": body}).json()
+    assert first["workflow_step"] == "DRAFTING"
+    assert first["llm_called"] is True
+
+
+def test_intake_template_download_and_legacy_links(test_client: TestClient) -> None:
+    resp = test_client.get("/static/intake-template.xlsx")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/vnd.openxmlformats")
+    token = test_client.post("/dev/simulate", json={"phone": "+14165550204", "body": "Hi"}).json()["form_token"]
+    legacy = test_client.get(f"/req/individual/{token}", follow_redirects=False)
+    assert legacy.status_code == 307 and legacy.headers["location"] == f"/intake/{token}"
+    assert test_client.get("/intake/not-a-real-token").status_code == 404
+
+
+def test_conversation_from_old_quote_flow_restarts_with_intake(test_client: TestClient) -> None:
+    settings = get_settings()
+    phone = "+14165550205"
+    with get_session_factory()() as db:
+        db.add(Conversation(
+            tenant_id=settings.default_tenant_id,
+            phone_hash=hash_phone(phone, f"simulator:{settings.phone_hash_salt}"),
+            phone_masked="***-0205",
+            workflow_step="CLARIFYING",
+            client_type="individual",
+            collected_fields={"clarifying_turns": 1},
+        ))
+        db.commit()
+    reply = test_client.post("/dev/simulate", json={"phone": phone, "body": "3000 messages"}).json()
+    assert reply["workflow_step"] == "AWAITING_INTAKE"
+    assert "/intake/" in reply["reply"]
 
 
 @pytest.fixture()
@@ -393,15 +391,6 @@ def _signed_webhook(client: TestClient, sender: str, to: str, body: str, sid: st
     return ElementTree.fromstring(response.content).findtext("Message")
 
 
-_INDIVIDUAL_PAYLOAD = {
-    "name": "Sam",
-    "role": "Consultant",
-    "team_size": 1,
-    "bottlenecks": "Email triage and proposal drafting",
-    "goal_30_day": "Save 5 hours a week",
-}
-
-
 @pytest.mark.parametrize("latest_channel", ["sms", "whatsapp"])
 def test_proactive_send_uses_latest_signed_route(
     test_client: TestClient, twilio_rest: MagicMock, latest_channel: str
@@ -412,14 +401,14 @@ def test_proactive_send_uses_latest_signed_route(
     first_sid = f"SM{uuid.uuid4().hex}"
     assert "Angad AI Services" in _signed_webhook(test_client, *first, "Hello", first_sid)
     reply = _signed_webhook(test_client, *latest, "Solo founder, 1 user", f"SM{uuid.uuid4().hex}")
-    form_path = re.search(r"/req/individual/[A-Za-z0-9_-]+", reply).group()
+    form_path = _intake_path(reply)
     assert _signed_webhook(test_client, *first, "Hello", first_sid) is None
 
-    sub = test_client.post(form_path, json=_INDIVIDUAL_PAYLOAD)
+    sub = test_client.post(form_path, json=_INTAKE_PAYLOAD)
     assert sub.status_code == 200
     assert sub.json()["proactive_sms_sent"] is True
     twilio_rest.create.assert_called_once_with(
-        to=latest[0], from_=latest[1], body=sub.json()["next_sms_preview"]
+        to=latest[0], from_=latest[1], body=sub.json()["reply_preview"]
     )
 
 
@@ -431,12 +420,12 @@ def test_simulator_isolated_from_twilio(
     start = test_client.post("/dev/simulate", json={"phone": phone, "body": "Hi", "message_sid": sid})
     assert start.json()["deduplicated"] is False
     reply = test_client.post("/dev/simulate", json={"phone": phone, "body": "Solo founder, 1 user"})
-    form_path = "/req/individual/" + reply.json()["form_token"]
+    form_path = "/intake/" + reply.json()["form_token"]
 
     real_reply = _signed_webhook(test_client, phone, sender, "Solo founder, 1 user", f"SM{uuid.uuid4().hex}")
-    assert "/req/individual/" in real_reply
+    assert "/intake/" in real_reply
     assert form_path not in real_reply
-    assert test_client.post(form_path, json=_INDIVIDUAL_PAYLOAD).json()["proactive_sms_sent"] is False
+    assert test_client.post(form_path, json=_INTAKE_PAYLOAD).json()["proactive_sms_sent"] is False
     twilio_rest.create.assert_not_called()
 
 
@@ -450,18 +439,18 @@ def test_existing_form_recovers_route_on_next_signed_inbound(
         # Older rows kept a recipient only, with no record of the original Twilio sender.
         db.add(Conversation(
             tenant_id=settings.default_tenant_id, phone_hash=hash_phone(phone, settings.phone_hash_salt),
-            phone_encrypted=encrypt_phone(phone), form_token=token, client_type="individual",
-            workflow_step="AWAITING_REQ_FORM",
+            phone_encrypted=encrypt_phone(phone), form_token=token,
+            workflow_step="AWAITING_INTAKE",
         ))
         db.commit()
 
-    submitted = test_client.post(f"/req/individual/{token}", json=_INDIVIDUAL_PAYLOAD)
+    submitted = test_client.post(f"/intake/{token}", json=_INTAKE_PAYLOAD)
     assert submitted.json()["proactive_sms_sent"] is False
     twilio_rest.create.assert_not_called()
     prompt = _signed_webhook(
         test_client, f"whatsapp:{phone}", "whatsapp:+14155550123", "DONE", f"SM{uuid.uuid4().hex}"
     )
-    assert prompt == submitted.json()["next_sms_preview"]
+    assert prompt == submitted.json()["reply_preview"]
     with get_session_factory()() as db:
         conversation = db.scalar(select(Conversation).where(Conversation.form_token == token))
         assert decrypt_phone(conversation.phone_encrypted) == f"whatsapp:{phone}"
@@ -622,4 +611,5 @@ def test_followups_and_multi_tenant_isolation(test_client: TestClient) -> None:
     fdata = f_resp.json()
     assert fdata["count"] == 1
     assert fdata["nudges"][0]["conversation_id"] == r_a.json()["conversation_id"]
-    assert len(fdata["nudges"][0]["nudge_text"]) <= 160
+    assert len(fdata["nudges"][0]["nudge_text"]) <= 320
+    assert "/intake/" in fdata["nudges"][0]["nudge_text"]

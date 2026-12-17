@@ -1,8 +1,10 @@
-# Angad AI Services — WhatsApp & SMS Client Intake, RAG Discovery & Automated Quoting Pipeline
+# Angad AI Services — WhatsApp Client Onboarding & Automated Proposals
 
-A durable, backend-first **AI Enablement Client Intake & Automated Quoting Engine** built with **FastAPI**, **Pydantic v2**, **SQLAlchemy 2.0**, **PostgreSQL 16**, the **Meta WhatsApp Cloud API**, and optional **Twilio SMS / WhatsApp webhooks**.
+A backend-first **AI-consulting client onboarding agent** built with **FastAPI**, **Pydantic v2**, **SQLAlchemy 2.0**, **PostgreSQL 16**, the **Meta WhatsApp Cloud API**, and optional **Twilio SMS / WhatsApp webhooks**.
 
-Prospects message in over WhatsApp (Meta Cloud API), the live web chat, or Twilio SMS, get classified into an **Individual / Small Team (`<=10` users)** or **Organization (`>10` users)** track, complete a mobile-friendly tokenized requirements form, undergo local TF-IDF RAG + structured LLM use-case analysis and concise SMS sizing clarifications, and receive a **100% deterministically computed itemized quote** backed by `knowledge_base/tech_stack_pricing.yaml`.
+A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a link to a short intake form plus a downloadable Excel template. They send their business details back by form, by returning the filled template (or any `.xlsx`, `.docx`, `.pdf`, `.csv` or `.txt`) on WhatsApp, or by typing them in chat. The agent asks only for what's missing, then promises a tailored proposal **within 30 minutes** and queues a background job to draft it. Every specific thing the client asks for is kept as a numbered request (R1, R2, ...) for the proposal to answer.
+
+**Build status:** Phase 0 (foundations) and Phase 1 (intake) are done. The automatic proposal agent is Phase 2; until it ships, the draft job hands the conversation to Angad with a polite message so the client is never left waiting.
 
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
 - **Live Railway API:** https://api-production-7a272805.up.railway.app
@@ -12,48 +14,43 @@ Prospects message in over WhatsApp (Meta Cloud API), the live web chat, or Twili
 
 ## Core Architecture
 
-> **Deterministic Python and SQL own conversation state, CASL opt-outs, `MessageSid` deduplication, PII redaction, SMS formatting, and every dollar calculation.**
-> The LLM is strictly scoped to structured Pydantic v2 classification, use-case selection from the catalog, and sizing clarification—never dollar arithmetic.
+> **Deterministic Python and SQL own conversation state, CASL opt-outs, `MessageSid` deduplication, PII redaction, message formatting, required-field checks, and every dollar calculation.**
+> The LLM only reads the client's text or document into a structured `IntakeRecord` (and, from Phase 2, drafts the proposal). Client documents are treated as data, never as instructions.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> INITIAL_CONTACT: First inbound SMS ("Hello")
-    INITIAL_CONTACT --> CLASSIFYING: Welcome + BACKGROUND_URL + team size prompt
-    CLASSIFYING --> AWAITING_REQ_FORM: Individual (<=10) or Org (>10) + /req/{type}/{token}
-
-    AWAITING_REQ_FORM --> CLARIFYING: POST /req/individual/{token} -> RAG + LLM -> 1-3 clarifying Qs
-    AWAITING_REQ_FORM --> USE_CASE_SELECTION: POST /req/org/{token} -> RAG + LLM -> numbered shortlist
-
-    USE_CASE_SELECTION --> CLARIFYING: User confirms use-case numbers -> 2nd LLM pass -> clarifying Qs
-    CLARIFYING --> QUOTED: 1-3 sizing turns -> Deterministic pricing_engine.py -> /quote/{token}
-
-    CLASSIFYING --> HANDED_OFF: Ask for Angad / human or frustrated
-    AWAITING_REQ_FORM --> HANDED_OFF: Ask for Angad / human or frustrated
-    USE_CASE_SELECTION --> HANDED_OFF: Ask for Angad / human or frustrated
-    CLARIFYING --> HANDED_OFF: Ask for Angad / human or frustrated
-    QUOTED --> HANDED_OFF: Ask for Angad / human or frustrated
+    [*] --> INITIAL_CONTACT: First message
+    INITIAL_CONTACT --> AWAITING_INTAKE: Greeting + /intake/{token} form + template.xlsx
+    INITIAL_CONTACT --> DRAFTING: Detailed first message or file with everything needed
+    AWAITING_INTAKE --> AWAITING_INTAKE: Short reply -> reminder; partial intake -> "still need ..."
+    AWAITING_INTAKE --> DRAFTING: Complete form, file or chat intake -> "within 30 minutes" + draft_proposal job
+    DRAFTING --> HANDED_OFF: Draft job fails or deadline passes -> client told, Angad emailed
+    AWAITING_INTAKE --> HANDED_OFF: Asks for Angad / human, or frustrated
+    DRAFTING --> HANDED_OFF: Asks for Angad / human, or frustrated
 ```
+
+Conversations left in a state from the earlier instant-quote flow restart at the greeting with the new intake.
 
 ---
 
 ## Key Capabilities & Guardrails
 
-- **Preserved Production Ingest (`app/ingest.py`, `app/main.py`):**
-  - Full-form cryptographic `X-Twilio-Signature` validation rebuilt from `PUBLIC_BASE_URL + /webhooks/twilio` (`VERIFY_TWILIO_SIGNATURE=true`).
-  - `UNIQUE(messages.message_sid)` webhook deduplication returning HTTP 200 `<Response/>` with zero state mutation.
-  - Deterministic CASL `STOP`/`UNSUBSCRIBE`/`CANCEL`/`END`/`QUIT` and `START` gate (`0` LLM calls when `OPTED_OUT`).
-  - Sync `def` webhook/simulate routes with `async def _read_twilio_form` dependency.
-- **RAG + Deterministic Pricing (`app/rag_analyzer.py`, `app/pricing_engine.py`):**
-  - `knowledge_base/use_cases.json`: 12 AI enablement use cases ranked via zero-ML-dependency TF-IDF + tag overlap scoring.
-  - `knowledge_base/tech_stack_pricing.yaml`: Pure-Python unit pricing for LLM APIs (fast/frontier), hosting/Postgres+pgvector tiers, Twilio SMS/A2P, OCR/TTS/webhook APIs, private LLM hosting, and Angad AI Services build/retainer fees.
-- **Mobile-Friendly Web Forms & Itemized Quotes (`app/web_forms.py`):**
-  - `GET` / `POST /req/individual/{token}` and `GET` / `POST /req/org/{token}` (accepts both HTML form POSTs and JSON).
-  - After form submission, an optional Twilio REST message uses the addresses from the signed inbound webhook. Replying `DONE` in the original chat retrieves the current prompt, including after a delivery failure.
-  - `GET /quote/{token}` (itemized HTML quote) and `GET /quote/{token}.json` (structured JSON).
-- **Performance, Privacy & SMS Hygiene (`app/llm_client.py`, `app/rules.py`):**
-  - Pooled module-level `httpx.Client` across OpenAI and Gemini structured JSON calls (plus deterministic offline `MOCK_LLM=true`).
-  - PIPEDA PII-redacting structured JSON logs scrubbing phones, emails, postal codes, licence strings, and Fernet ciphertexts; `whatsapp:` phone prefix normalization.
-  - Plain-text Markdown stripping with `<= 160` chars for normal turns and `<= 320` chars only when a URL is included.
+- **Ingest (`app/ingest.py`, `app/main.py`, `app/whatsapp_cloud.py`):**
+  - Meta `X-Hub-Signature-256` and Twilio `X-Twilio-Signature` validation.
+  - `UNIQUE(messages.message_sid)` webhook deduplication with zero state mutation.
+  - Deterministic CASL `STOP`/`UNSUBSCRIBE`/`CANCEL`/`END`/`QUIT` and `START` gate (no LLM calls while `OPTED_OUT`).
+  - WhatsApp documents and images are accepted. Documents are downloaded from the Graph API in a background job (max 10 MB); images get a polite request for the file or form.
+- **Intake (`app/intake.py`, `app/intake_docs.py`, `app/intake_jobs.py`):**
+  - `GET` / `POST /intake/{token}`: one mobile-friendly form (HTML form posts or JSON). Old `/req/{type}/{token}` links redirect to it.
+  - `GET /static/intake-template.xlsx`: the Excel template (regenerate with `python scripts/make_intake_template.py`).
+  - Files are read with openpyxl, python-docx and pypdf, then the LLM extracts an `IntakeRecord`. Required fields are checked in code: business description, workflows, pain points, team size and tools.
+  - Each submission is stored in `intake_documents` with its source, SHA-256 and extracted text. Newer answers fill gaps without erasing earlier ones.
+  - Replying `DONE`, `STATUS` or `NEXT` repeats the latest prompt without changing state (useful after a missed delivery).
+- **Background jobs (`app/worker.py`, `app/proposal_agent.py`):** file reading and proposal drafting run outside the webhook, with retries and a deadline fallback that hands the client to Angad.
+- **Catalog & Pricing (`app/rag_analyzer.py`, `app/pricing_engine.py`):** 12 catalog use cases ranked by TF-IDF + tag overlap, and pure-Python pricing from `knowledge_base/tech_stack_pricing.yaml`. Both feed the Phase 2 proposal agent.
+- **Privacy & message hygiene (`app/llm_client.py`, `app/rules.py`):**
+  - PIPEDA PII-redacting structured JSON logs (phones, emails, postal codes, Fernet ciphertexts); phone numbers are never sent to the LLM.
+  - Plain-text Markdown stripping, `<= 160` chars per reply, or `<= 320` when a link is included.
 
 ---
 
@@ -63,28 +60,39 @@ stateDiagram-v2
 relayquote-sms-agent/
 ├── knowledge_base/
 │   ├── use_cases.json             # 12 AI enablement use cases with tags, complexity & components
-│   └── tech_stack_pricing.yaml    # Deterministic unit costs & Angad AI Services fee tables
+│   ├── tech_stack_pricing.yaml    # Deterministic unit costs & Angad AI Services fee tables
+│   └── intake_template.xlsx       # Template clients fill in and send back on WhatsApp
 ├── app/
 │   ├── config.py                  # pydantic-settings + DATABASE_URL normalization
-│   ├── db.py                      # Multi-tenant SQLAlchemy 2.0 models + idempotent column migration
-│   ├── schemas.py                 # Pydantic v2 contracts for forms, LLM outputs, pricing & APIs
+│   ├── db.py                      # Multi-tenant SQLAlchemy 2.0 models; runs Alembic on startup
+│   ├── migrations/                # Alembic migrations (0001 baseline, 0002 jobs, 0003 intake_documents)
+│   ├── schemas.py                 # Pydantic v2 contracts: IntakeRecord, forms, LLM outputs, pricing & APIs
 │   ├── rules.py                   # Phone norm/hash/mask/Fernet, PII logger, 160/320 SMS, handoff rules
 │   ├── llm_client.py              # Pooled httpx.Client + OpenAI / Gemini / MOCK_LLM=true
-│   ├── rag_analyzer.py            # Pure-Python TF-IDF + tag retrieval & LLM requirements analyzer
+│   ├── rag_analyzer.py            # Pure-Python TF-IDF + tag retrieval over the use-case catalog
 │   ├── pricing_engine.py          # Pure-Python deterministic cost calculator (zero LLM math)
-│   ├── engine.py                  # 7-state orchestrator & handoff_to_human()
+│   ├── engine.py                  # Conversation state machine, intake handling & handoff_to_human()
+│   ├── intake.py                  # Required fields, merging, request numbering, offline mock extractor
+│   ├── intake_docs.py             # xlsx / docx / pdf / csv / txt -> text
+│   ├── intake_jobs.py             # Background job: download a WhatsApp file, read it, extract intake
+│   ├── proposal_agent.py          # draft_proposal job (Phase 2 placeholder: falls back to Angad)
+│   ├── worker.py                  # Durable jobs table worker with retries and deadlines
+│   ├── notify.py                  # Email to Angad (SMTP)
 │   ├── ingest.py                  # Shared intake: MessageSid dedup, CASL gate, channel-aware proactive sends
 │   ├── whatsapp_cloud.py          # Meta Cloud API: verify handshake, X-Hub-Signature-256, parsing, Graph sends
-│   ├── web_forms.py               # /req/individual/{token}, /req/org/{token}, /quote/{token}[.json]
+│   ├── web_forms.py               # /intake/{token} form, template download, web chat UI
 │   └── main.py                    # FastAPI app (/health, /webhooks/whatsapp, /webhooks/twilio, /dev/simulate, /jobs/followups)
 ├── scripts/
-│   └── chat_cli.py                # Interactive terminal simulator with :submit and :quote helpers
+│   ├── chat_cli.py                # Interactive terminal simulator with :submit and :jobs helpers
+│   └── make_intake_template.py    # Regenerates knowledge_base/intake_template.xlsx
 ├── tests/
-│   ├── test_pipeline.py           # Full Individual/Org E2E, pricing math, CASL, Twilio & PIPEDA tests
+│   ├── test_pipeline.py           # Intake E2E (form & chat), pricing math, CASL, Twilio & PIPEDA tests
+│   ├── test_intake.py             # Document reading, required fields, merging, mock extractor
+│   ├── test_foundations.py        # Migrations, job worker, owner email, endpoint keys
 │   ├── test_prompt_replay.py      # DONE replays the current prompt without advancing state
-│   └── test_whatsapp_cloud.py     # Meta handshake, signatures, dedup, BSUID users, STOP, form follow-ups
+│   └── test_whatsapp_cloud.py     # Meta handshake, signatures, dedup, files & images, STOP, follow-ups
 ├── evals/
-│   ├── cases.json                 # 18 automated end-to-end scenarios
+│   ├── cases.json                 # 21 automated end-to-end scenarios
 │   ├── run_evals.py               # Deterministic + optional LLM-as-a-judge runner
 │   └── REPORT.md                  # Auto-generated scorecard
 ├── Dockerfile                     # python:3.12-slim container (no railway.json / railway.toml)
@@ -98,7 +106,9 @@ relayquote-sms-agent/
 
 ### Try the conversation on your phone
 
-Open the [live web chat](https://api-production-7a272805.up.railway.app/chat), send `Hello`, and answer the team-size question. Open the form link, submit the form, then return to the same chat and send `DONE`. An individual or small team receives a sizing question. An organization first receives a numbered list of use cases and can reply with the numbers it wants or `ALL`. Answer the sizing questions to receive the itemized quote link.
+Open the [live web chat](https://api-production-7a272805.up.railway.app/chat) and send `Hello`. Open the form link and submit it, or tap **Send sample business details** to type them in chat instead. Either way the agent confirms your proposal is on its way, or lists the fields it still needs. On WhatsApp you can also send the filled-in template file back.
+
+The live deployment runs the version before Phase 1 until it is redeployed.
 
 ### WhatsApp setup (Meta Cloud API, free test number)
 
@@ -134,7 +144,7 @@ cp .env.example .env
 # 3. Run unit & integration tests (offline MOCK_LLM=true)
 MOCK_LLM=true pytest -v
 
-# 4. Run 18-case evaluation harness -> writes evals/REPORT.md
+# 4. Run 21-case evaluation harness -> writes evals/REPORT.md
 MOCK_LLM=true python evals/run_evals.py
 
 # 5. Start API server & test interactively via CLI
@@ -150,8 +160,7 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | --- | --- |
 | `DATABASE_URL` | Postgres URL (`postgres://` and `postgresql://` auto-normalize to `postgresql+psycopg://`). |
 | `DEFAULT_TENANT_ID` | Defaults to `angad-ai-services`. |
-| `PUBLIC_BASE_URL` | External HTTPS origin (e.g., `https://${{RAILWAY_PUBLIC_DOMAIN}}`) for form/quote URLs & Twilio signature rebuild. |
-| `BACKGROUND_URL` | Link to Angad's background/bio included in the welcome SMS. |
+| `PUBLIC_BASE_URL` | External HTTPS origin (e.g., `https://${{RAILWAY_PUBLIC_DOMAIN}}`) for the intake form and template links & Twilio signature rebuild. |
 | `MOCK_LLM` / `LLM_PROVIDER` | `true` for offline deterministic mode; `false` with `openai` or `gemini` API keys. |
 | `VERIFY_TWILIO_SIGNATURE` | Set `true` in production with `TWILIO_AUTH_TOKEN`. |
 | `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` | Meta Cloud API credentials for sending WhatsApp replies via `graph.facebook.com/{WHATSAPP_GRAPH_API_VERSION}`. |
@@ -162,7 +171,7 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | `JOBS_API_KEY` | Required as `X-Api-Key` on `/jobs/*` when set. Set it in production. |
 | `DEMO_CHAT_ENABLED` / `DEV_API_KEY` | `/dev/simulate` is open while the demo chat is enabled (default). Set `DEMO_CHAT_ENABLED=false` to require `DEV_API_KEY`. |
 | `WORKER_ENABLED` / `WORKER_POLL_SECONDS` | Background job worker thread inside the app (default on, polls every 5 s). |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` / `OWNER_EMAIL` | Email to Angad on handoffs. Off until `SMTP_HOST` and `OWNER_EMAIL` are set. |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` / `OWNER_EMAIL` | Email to Angad on handoffs, including proposal fallbacks with the client's intake summary. Off until `SMTP_HOST` and `OWNER_EMAIL` are set. |
 | `PORTFOLIO_URL` / `PROPOSAL_DEADLINE_MIN` | Proposal agent settings (portfolio link; minutes before falling back to Angad). |
 
 ### Database migrations and background jobs
@@ -174,7 +183,7 @@ DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic upgrade head
 DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic revision --autogenerate -m "describe change"
 ```
 
-Slow work (owner emails now, proposal drafting next) runs as rows in the `jobs` table, handled by a worker thread started with the app (`app/worker.py`). Failed jobs retry after 1, 3 and 9 minutes. A job past its deadline runs its fallback instead, and a job interrupted by a restart is picked up again after 5 minutes.
+Slow work (reading WhatsApp files, drafting proposals, owner emails) runs as rows in the `jobs` table, handled by a worker thread started with the app (`app/worker.py`). Failed jobs retry after 1, 3 and 9 minutes. A job past its deadline runs its fallback instead, and a job interrupted by a restart is picked up again after 5 minutes.
 
 ### Docker Build
 ```bash

@@ -21,6 +21,7 @@ from app.worker import (
 from test_pipeline import test_client  # noqa: F401  (fixture)
 
 CALLS: list[str] = []
+HEAD = sorted(p.name.split("_")[0] for p in (Path(__file__).parent.parent / "app" / "migrations" / "versions").glob("0*.py"))[-1]
 
 
 def _ok(_db, job: Job) -> None:
@@ -63,16 +64,17 @@ def test_fresh_database_is_migrated_to_head(tmp_path: Path) -> None:
     init_db()
     init_db()  # idempotent
     insp = inspect(create_engine(url))
-    assert {"conversations", "messages", "jobs", "alembic_version"} <= set(insp.get_table_names())
+    assert {"conversations", "messages", "jobs", "intake_documents", "alembic_version"} <= set(insp.get_table_names())
     with create_engine(url).connect() as conn:
-        assert conn.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+        assert conn.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
 
 
 def test_pre_alembic_database_is_stamped_then_upgraded(tmp_path: Path) -> None:
     """The live Railway database was built with create_all() and has no alembic_version table."""
     url = f"sqlite:///{tmp_path / 'legacy.db'}"
     legacy_engine = create_engine(url)
-    legacy_tables = [t for name, t in Base.metadata.tables.items() if name != "jobs"]
+    baseline = {"conversations", "messages", "handoffs", "requirements_submissions", "quotes"}
+    legacy_tables = [t for name, t in Base.metadata.tables.items() if name in baseline]
     Base.metadata.create_all(legacy_engine, tables=legacy_tables)
     with legacy_engine.begin() as conn:
         conn.execute(text("INSERT INTO conversations (id, tenant_id, phone_hash, phone_masked, consent_status, "
@@ -86,7 +88,7 @@ def test_pre_alembic_database_is_stamped_then_upgraded(tmp_path: Path) -> None:
     insp = inspect(create_engine(url))
     assert "jobs" in insp.get_table_names()
     with create_engine(url).connect() as conn:
-        assert conn.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+        assert conn.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
         assert conn.scalar(text("SELECT count(*) FROM conversations")) == 1  # data kept
 
 
