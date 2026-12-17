@@ -73,3 +73,13 @@ service_fees:
   monthly_retainer_usd:
     individual: 350
     organization: 1250
+
+# Automatic proposals (Phase 2)
+proposal:
+  # Fixed fee for a request the known components can't express (scoped during Phase 1).
+  discovery_item_usd: 750
+  # A total build price outside this range is still sent, with a note that the final price
+  # is confirmed at the Phase 1 scope lock.
+  build_price_bounds_usd: [1500, 25000]
+  # Team size above this is priced as an organization.
+  individual_max_team_size: 10

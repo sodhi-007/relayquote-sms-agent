@@ -182,10 +182,10 @@
     }
   },
   {
-    "id": "job_01_draft_job_falls_back_to_angad",
-    "category": "Proposal Jobs",
-    "description": "Until Phase 2 ships, the draft job hands the conversation to Angad with the failover message; the client is never left waiting.",
-    "phone": "+14165552001",
+    "id": "prop_01_small_business_two_requests",
+    "category": "Proposal Agent",
+    "description": "Bakery (9 people) with two requests: proposal sent automatically, both requests answered in the page and PDF, priced as an individual/small team.",
+    "phone": "+14165552101",
     "steps": [
       {
         "action": "simulate",
@@ -215,14 +215,263 @@
       }
     ],
     "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "reply_contains": "/proposal/",
+      "proposal": {
+        "status": "SENT",
+        "requests": 2,
+        "client_type": "individual"
+      }
+    }
+  },
+  {
+    "id": "prop_02_organization_residency",
+    "category": "Proposal Agent",
+    "description": "85-person property manager with three requests including Canadian data residency: covered with a condition, priced as an organization.",
+    "phone": "+14165552102",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Lakeshore Property Group",
+          "business_description": "Property management company running 40 residential buildings",
+          "workflows": "Tenant maintenance requests, lease renewals and vendor dispatch",
+          "pain_points": "Maintenance tickets come in by phone, email and text and get missed",
+          "team_size": 85,
+          "systems_used": "Yardi, Outlook, Microsoft Teams",
+          "compliance": "Tenant data must stay in Canada",
+          "specific_requests": "1. Tenant chatbot that logs maintenance tickets\n2. French and English support\n3. Weekly vacancy report"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "DONE"
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "reply_contains": "answering all 3 of your requests",
+      "proposal": {
+        "requests": 3,
+        "client_type": "organization"
+      }
+    }
+  },
+  {
+    "id": "prop_03_infeasible_request_gets_alternative",
+    "category": "Proposal Agent",
+    "description": "A request that cannot responsibly be promised is marked not feasible yet, with an alternative, instead of being dropped.",
+    "phone": "+14165552103",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "Guarantee 100% accuracy on every order\nWhatsApp order-taking assistant"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "DONE"
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "proposal": {
+        "requests": 2,
+        "statuses": {
+          "R1": "not_feasible_now",
+          "R2": "covered"
+        }
+      }
+    }
+  },
+  {
+    "id": "prop_04_custom_system_needs_discovery",
+    "category": "Proposal Agent",
+    "description": "A request outside the known components (legacy in-house system) is covered with a condition and priced as a fixed-fee Discovery item.",
+    "phone": "+14165552104",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "Connect our legacy in-house inventory tool"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "DONE"
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "proposal": {
+        "requests": 1,
+        "statuses": {
+          "R1": "covered_with_constraint"
+        },
+        "discovery_items": 1
+      }
+    }
+  },
+  {
+    "id": "prop_05_no_specific_requests",
+    "category": "Proposal Agent",
+    "description": "An intake with no specific requests still gets a proposal from the pain points alone.",
+    "phone": "+14165552105",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": ""
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "DONE"
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "proposal": {
+        "requests": 0
+      }
+    }
+  },
+  {
+    "id": "prop_06_accept_goes_to_angad",
+    "category": "Proposal Agent",
+    "description": "Tapping Accept on the proposal hands the conversation to Angad to lock scope and send the contract (Phase 2 interim).",
+    "phone": "+14165552106",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "Accept",
+        "expect_llm_called": false
+      }
+    ],
+    "assertions": {
       "workflow_step": "HANDED_OFF",
-      "handoff_reason": "PROPOSAL_FAILOVER",
-      "reply_contains": "angad"
+      "handed_off": true,
+      "handoff_reason": "PROPOSAL_ACCEPTED",
+      "reply_contains": "phase 1 scope"
+    }
+  },
+  {
+    "id": "prop_07_client_dollar_figures_in_intake",
+    "category": "Proposal Agent",
+    "description": "Dollar figures the client wrote (overdue invoices, budget) may be quoted back; the proposal is still sent automatically.",
+    "phone": "+14165552107",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "About $12k in invoices are more than 30 days overdue and the owner spends 6-8 hours a week retyping quotes",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager",
+          "budget": "$3k-$6k to start, plus up to $200/month to run"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "DONE"
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "proposal": {
+        "requests": 2
+      }
     }
   },
   {
     "id": "job_02_messages_while_drafting",
-    "category": "Proposal Jobs",
+    "category": "Proposal Agent",
     "description": "Messages during DRAFTING are noted and acknowledged; DONE replays the acknowledgement without an AI call.",
     "phone": "+14165552002",
     "steps": [

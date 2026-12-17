@@ -300,6 +300,53 @@ class IntakeDocument(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
+
+class Proposal(Base):
+    """One proposal version sent (or about to be sent) to a client.
+
+    Sent versions are never edited: a revision is a new row with the next version number.
+    ``audit`` keeps the check results, repair rounds, critic notes and timings so every
+    automatically sent proposal can be reviewed later.
+    """
+
+    __tablename__ = "proposals"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "version", name="uq_proposals_conversation_version"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # The job that produced it: a retried job finds its proposal instead of making a second one.
+    job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), nullable=True, unique=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # READY -> SENT, or DISCARDED if the client opted out / walked away while it was drafted.
+    # Phase 3 adds SUPERSEDED, ACCEPTED and REJECTED.
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
+    token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    ref: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    business_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
+    requests: Mapped[list[dict[str, Any]]] = mapped_column(JSONBType, nullable=False, default=list)
+    draft: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    pricing: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    audit: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    whatsapp_message_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 _engine: Optional[Engine] = None
 _session_factory: Optional[sessionmaker[Session]] = None
 

@@ -40,7 +40,7 @@ from app.worker import enqueue_job
 logger = get_logger("angad_ai.engine")
 
 ACTIVE_FOLLOWUP_STEPS: tuple[str, ...] = ("AWAITING_INTAKE",)
-KNOWN_STEPS = frozenset({"INITIAL_CONTACT", "AWAITING_INTAKE", "DRAFTING", "HANDED_OFF"})
+KNOWN_STEPS = frozenset({"INITIAL_CONTACT", "AWAITING_INTAKE", "DRAFTING", "PROPOSAL_SENT", "HANDED_OFF"})
 REPLAY_COMMANDS = frozenset({"DONE", "SUBMITTED", "READY", "NEXT", "STATUS"})
 MAX_NOTES = 20
 MAX_NOTE_CHARS = 1000
@@ -61,7 +61,39 @@ _HANDOFF_REPLIES: dict[str, str] = {
     "CUSTOMER_FRUSTRATED": (
         "Sorry for the friction. I've escalated your thread directly to Angad who will follow up shortly. Reply STOP to opt out."
     ),
+    "PROPOSAL_ACCEPTED": (
+        "Wonderful, thank you! Angad will confirm the Phase 1 scope with you and send the contract within 1 business day."
+    ),
+    "PROPOSAL_CHANGES": (
+        "Thanks, noted! Angad will update your proposal with these changes and get back to you personally."
+    ),
+    "PROPOSAL_DECLINED": (
+        "Understood, thank you for considering Angad AI Services. If anything changes, just message here."
+    ),
 }
+
+# Phase 2 interim: replies to a sent proposal go to Angad. Phase 3 automates revisions,
+# the scope lock and the rejection kill switch.
+_ACCEPT_WORDS = frozenset({"accept", "accepted", "i accept", "yes", "yes please", "let's go", "lets go", "go ahead"})
+_DECLINE_WORDS = frozenset({"not interested", "no thanks", "no thank you", "decline", "reject"})
+_CHANGES_WORDS = frozenset({"request changes", "changes", "change", "modify"})
+ASK_FOR_CHANGES_REPLY = "Sure! What would you like to change? Describe it in one message and I'll pass it on."
+# Greetings and acknowledgements after the proposal: remind the client of the options, no handoff.
+_SMALL_TALK_WORDS = frozenset(
+    "hi hello hey hiya yo there thanks thank you thx ty ok okay k cool great nice good morning afternoon "
+    "evening got it received seen sure alright how are hmm".split()
+)
+PROPOSAL_OPTIONS_REPLY = (
+    "Your proposal is here: {url} Reply Accept to go ahead, Request changes to change something, "
+    "or Not interested to close it."
+)
+
+
+def _is_small_talk(normalized: str) -> bool:
+    """A greeting, a thank-you, or a message too short to act on (at most 2 words)."""
+    words = [w.strip("?!.,'") for w in normalized.split()]
+    words = [w for w in words if w]
+    return not words or len(words) <= 2 or all(w in _SMALL_TALK_WORDS for w in words)
 
 _UNSUPPORTED_FILE_REPLIES: dict[str, str] = {
     "type": "Sorry, I can only read Excel, Word, PDF, CSV or text files. Please resend it in one of those, or use the form: {form}",
@@ -390,6 +422,11 @@ def build_opt_in_resume_reply(conversation: Conversation, settings: Optional[Set
         return format_sms("Welcome back! Your proposal is being prepared and will arrive here shortly.", max_len=160)
     if step == "AWAITING_INTAKE":
         return format_sms_auto("Welcome back! " + intake_reminder(conversation, settings))
+    if step == "PROPOSAL_SENT":
+        token = (conversation.collected_fields or {}).get("proposal_token")
+        if token:
+            cfg = settings or get_settings()
+            return format_sms_auto(f"Welcome back! Your AI proposal is here: {cfg.effective_public_base_url}/proposal/{token}")
     return format_sms(
         "Welcome back to Angad AI Services! Say hi to get started on your tailored AI proposal.", max_len=160
     )
@@ -398,6 +435,43 @@ def build_opt_in_resume_reply(conversation: Conversation, settings: Optional[Set
 # ---------------------------------------------------------------------------------------------
 # Turn dispatch
 # ---------------------------------------------------------------------------------------------
+
+
+def _proposal_reply_turn(
+    db: Session,
+    conversation: Conversation,
+    inbound_text: str,
+    media: Optional[InboundMedia],
+) -> EngineTurnResult:
+    """PROPOSAL_SENT (Phase 2 interim): replay on DONE; small talk gets the options; accept, decline or changes go to Angad."""
+    from app.proposal_service import build_proposal_url, latest_proposal
+
+    text = (inbound_text or "").strip()
+    if media is None and text.upper() in REPLAY_COMMANDS:
+        prompt = (conversation.collected_fields or {}).get("pending_sms_prompt") or ""
+        return EngineTurnResult(reply=format_sms_auto(prompt), llm_called=False)
+
+    normalized = " ".join(text.lower().split()).strip(" .!")
+    if media is None and normalized in _CHANGES_WORDS:
+        return EngineTurnResult(reply=ASK_FOR_CHANGES_REPLY, llm_called=False)
+
+    proposal = latest_proposal(db, conversation.id)
+    if normalized in _ACCEPT_WORDS:
+        reason = "PROPOSAL_ACCEPTED"
+    elif normalized in _DECLINE_WORDS:
+        reason = "PROPOSAL_DECLINED"
+    elif media is None and _is_small_talk(normalized):
+        url = build_proposal_url(proposal) if proposal else ""
+        return EngineTurnResult(reply=format_sms_auto(PROPOSAL_OPTIONS_REPLY.format(url=url)), llm_called=False)
+    else:
+        reason = "PROPOSAL_CHANGES"
+    reference = (
+        f"Proposal {proposal.ref} v{proposal.version}: {build_proposal_url(proposal)}" if proposal else "No proposal found"
+    )
+    if media is not None:
+        text = f"[sent a {media.kind}] {text}".strip()
+    _, reply = handoff_to_human(db, conversation, reason, f"{reference}\n\nClient wrote: {text or '(no text)'}")
+    return EngineTurnResult(reply=reply, llm_called=False, handed_off=True, handoff_reason=reason)
 
 
 def process_conversation_turn(
@@ -443,6 +517,9 @@ def process_conversation_turn(
 
     if step == "AWAITING_INTAKE":
         return _intake_turn(db, conversation, inbound_text, media, cfg, llm_client)
+
+    if step == "PROPOSAL_SENT":
+        return _proposal_reply_turn(db, conversation, inbound_text, media)
 
     # DRAFTING: keep everything the client adds for the proposal agent.
     text = (inbound_text or "").strip()

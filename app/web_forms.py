@@ -9,17 +9,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db import Conversation, Quote, get_db
+from app.db import Conversation, Proposal, Quote, get_db
 from app.engine import apply_intake
 from app.ingest import send_proactive_sms
 from app.intake import FIELD_LABELS, REQUIRED_INTAKE_FIELDS, extracted_from_form
 from app.intake_docs import XLSX_MIME
+from app.proposal_service import PdfUnavailable, pdf_filename, render_proposal_html, render_proposal_pdf
 from app.rules import get_logger
 from app.schemas import IntakeFormInput, QuoteDetailResponse
 
@@ -192,6 +193,7 @@ _CHAT_HTML = r"""<!doctype html>
         INITIAL_CONTACT: ["Hello"],
         AWAITING_INTAKE: [sampleIntake, "DONE", "Speak with Angad"],
         DRAFTING: ["DONE", "Speak with Angad"],
+        PROPOSAL_SENT: ["DONE", "Accept", "Request changes", "Not interested"],
         HANDED_OFF: ["STOP", "START"],
       };
       const list = presets[step] || ["Hello", "DONE", "STOP"];
@@ -480,6 +482,41 @@ def intake_template() -> FileResponse:
         _TEMPLATE_PATH,
         media_type=XLSX_MIME,
         filename="Angad-AI-Services-intake-template.xlsx",
+    )
+
+
+def _published_proposal(db: Session, token: str) -> Proposal:
+    proposal = db.scalar(select(Proposal).where(Proposal.token == token))
+    if proposal is None or proposal.status in ("READY", "DISCARDED"):
+        raise HTTPException(status_code=404, detail="Proposal not found.")
+    return proposal
+
+
+# The .pdf route must be registered before /proposal/{token}, which would also match "x.pdf".
+@router.get("/proposal/{token}.pdf")
+def get_proposal_pdf(token: str, db: Session = Depends(get_db)) -> Response:
+    proposal = _published_proposal(db, token)
+    try:
+        pdf = render_proposal_pdf(proposal)
+    except PdfUnavailable:
+        raise HTTPException(status_code=503, detail="PDF is temporarily unavailable; open the web version instead.")
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{pdf_filename(proposal)}"',
+            "Cache-Control": "private, no-store",
+            "X-Robots-Tag": "noindex",
+        },
+    )
+
+
+@router.get("/proposal/{token}", response_class=HTMLResponse)
+def get_proposal_page(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
+    proposal = _published_proposal(db, token)
+    return HTMLResponse(
+        content=render_proposal_html(proposal),
+        headers={"Cache-Control": "private, no-store", "X-Robots-Tag": "noindex"},
     )
 
 

@@ -123,6 +123,99 @@ class PricingLineItem(BaseModel):
     amount_usd: int
 
 
+# ---------------------------------------------------------------------------------------------
+# Proposal agent (Phase 2). The AI writes a ProposalDraft; code checks it and prices it.
+# Field limits are enforced by app/proposal_checks.py (with a repair round), not by the schema,
+# so a slightly long answer can be fixed instead of discarding the whole draft.
+# ---------------------------------------------------------------------------------------------
+
+CoverageStatus = Literal["covered", "covered_with_constraint", "not_feasible_now"]
+ComplianceFlag = Literal["canada_residency", "pii_soc2"]
+
+
+class DevisedUseCase(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    ref: str  # UC1, UC2, ...
+    catalog_id: Optional[str] = None  # null for a use case not in the catalog
+    name: str
+    problem_solved: str  # must point at a pain point from the intake
+    how_it_works: str
+    complexity: ComplexityTier
+    components: list[str] = Field(default_factory=list)  # only the known components
+    integrations: list[str] = Field(default_factory=list)  # client systems involved
+    phase: Literal[1, 2] = 1
+    addresses_requests: list[str] = Field(default_factory=list)  # R ids
+
+
+class RequestCoverage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    request_id: str
+    status: CoverageStatus
+    use_case_ref: Optional[str] = None
+    explanation: str
+    alternative: str = ""  # required when status is not_feasible_now
+
+
+class DiscoveryItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: str
+    reason: str
+    request_id: Optional[str] = None
+
+
+class ProposalSizing(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    monthly_volume: int = Field(default=2000, ge=0)
+    hosting_mode: HostingMode = "cloud"
+    compliance_flags: list[ComplianceFlag] = Field(default_factory=list)
+
+
+class ProposalDraft(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    executive_summary: str
+    use_cases: list[DevisedUseCase]
+    request_coverage: list[RequestCoverage] = Field(default_factory=list)
+    discovery_items: list[DiscoveryItem] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    phase1_deliverables: list[str] = Field(default_factory=list)
+    sizing: ProposalSizing = Field(default_factory=ProposalSizing)
+
+
+class WeakAnswer(BaseModel):
+    request_id: str
+    problem: str
+
+
+class CriticVerdict(BaseModel):
+    """Second opinion on whether each request's answer really addresses it."""
+
+    weak_answers: list[WeakAnswer] = Field(default_factory=list)
+
+
+class ProposalLineItem(PricingLineItem):
+    phase: Literal[1, 2] = 1
+
+
+class ProposalPricing(BaseModel):
+    currency: str = "USD"
+    client_type: ClientType
+    build_items: list[ProposalLineItem]
+    phase1_build_usd: int
+    later_phases_build_usd: int
+    total_build_usd: int
+    monthly_items: list[PricingLineItem]
+    monthly_low_usd: int
+    monthly_high_usd: int
+    monthly_retainer_usd: int
+    notes: list[str] = Field(default_factory=list)
+
+
 class QuoteCalculation(BaseModel):
     currency: str = "USD"
     client_type: ClientType

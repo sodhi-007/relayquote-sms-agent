@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import tempfile
+import io
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from fastapi.testclient import TestClient  # noqa: E402
+from pypdf import PdfReader  # noqa: E402
 from sqlalchemy import func, select  # noqa: E402
 
 from app.config import clear_settings_cache, get_settings  # noqa: E402
@@ -27,6 +29,7 @@ from app.db import (  # noqa: E402
     IntakeDocument,
     Job,
     Message,
+    Proposal,
     Quote,
     RequirementsSubmission,
     configure_database,
@@ -71,6 +74,8 @@ def _attach_log_capture() -> tuple[_EvalLogCapture, list[logging.Logger]]:
         logging.getLogger("angad_ai.worker"),
         logging.getLogger("angad_ai.notify"),
         logging.getLogger("angad_ai.whatsapp"),
+        logging.getLogger("angad_ai.proposal_agent"),
+        logging.getLogger("angad_ai.proposals"),
     ]
     for lg in loggers:
         lg.addHandler(capture)
@@ -90,6 +95,7 @@ def _setup_database(tmp_dir: Path) -> str:
             init_db()
             with get_session_factory()() as db:
                 db.query(Job).delete()
+                db.query(Proposal).delete()
                 db.query(IntakeDocument).delete()
                 db.query(Quote).delete()
                 db.query(RequirementsSubmission).delete()
@@ -117,6 +123,53 @@ def _check_sms_limits(reply: str, idx: int, failures: list[str]) -> None:
         failures.append(f"Step {idx}: reply exceeded {cap}-char limit ({len(reply)} chars)")
     if has_markdown(reply):
         failures.append(f"Step {idx}: reply contained Markdown: {reply!r}")
+
+
+def _check_proposal(client: TestClient, conversation_id: str, expect: dict[str, Any], failures: list[str]) -> None:
+    """Every request answered, in the stored draft, the web page and the PDF; prices from code."""
+    with get_session_factory()() as db:
+        proposal = db.scalar(
+            select(Proposal)
+            .where(Proposal.conversation_id == uuid.UUID(conversation_id))
+            .order_by(Proposal.version.desc())
+        )
+        if proposal is None:
+            failures.append("Expected a proposal, found none")
+            return
+        db.expunge(proposal)
+    if proposal.status != expect.get("status", "SENT"):
+        failures.append(f"Expected proposal status {expect.get('status', 'SENT')}, got {proposal.status}")
+    request_ids = [r["id"] for r in proposal.requests]
+    answered = sorted(c["request_id"] for c in proposal.draft.get("request_coverage", []))
+    if answered != sorted(request_ids):
+        failures.append(f"Requests answered {answered} != requests {request_ids}")
+    if "requests" in expect and len(request_ids) != expect["requests"]:
+        failures.append(f"Expected {expect['requests']} requests, got {len(request_ids)}")
+    for rid, status in (expect.get("statuses") or {}).items():
+        got = next((c["status"] for c in proposal.draft["request_coverage"] if c["request_id"] == rid), None)
+        if got != status:
+            failures.append(f"Expected {rid} status {status}, got {got}")
+    discovery = sum(1 for i in proposal.pricing["build_items"] if i["category"] == "Discovery")
+    if discovery != expect.get("discovery_items", 0):
+        failures.append(f"Expected {expect.get('discovery_items', 0)} discovery items, got {discovery}")
+    pricing = proposal.pricing
+    line_total = sum(i["amount_usd"] for i in pricing["build_items"])
+    if line_total != pricing["total_build_usd"] or pricing["total_build_usd"] <= 0:
+        failures.append(f"Build items sum to {line_total}, total says {pricing['total_build_usd']}")
+    if "client_type" in expect and pricing["client_type"] != expect["client_type"]:
+        failures.append(f"Expected client_type {expect['client_type']}, got {pricing['client_type']}")
+
+    page = client.get(f"/proposal/{proposal.token}")
+    if page.status_code != 200:
+        failures.append(f"Proposal page returned {page.status_code}")
+    pdf = client.get(f"/proposal/{proposal.token}.pdf")
+    if pdf.status_code != 200 or not pdf.content.startswith(b"%PDF"):
+        failures.append(f"Proposal PDF returned {pdf.status_code}")
+        return
+    pdf_text = "".join(p.extract_text() for p in PdfReader(io.BytesIO(pdf.content)).pages)
+    for rid in request_ids:
+        if rid not in page.text or rid not in pdf_text:
+            failures.append(f"{rid} missing from the proposal page or PDF")
 
 
 def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) -> dict[str, Any]:
@@ -337,6 +390,9 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
                 )
                 if kinds != sorted(assertions["jobs_queued"]):
                     failures.append(f"Expected queued jobs {assertions['jobs_queued']}, got {kinds}")
+
+        if "proposal" in assertions and conversation_id:
+            _check_proposal(client, conversation_id, assertions["proposal"], failures)
 
         if "expected_message_count" in assertions and conversation_id:
             with get_session_factory()() as db:

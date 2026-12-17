@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     # Proposal agent
     portfolio_url: str = ""
     proposal_deadline_min: int = 25  # fall back to Angad if no proposal is out by then
+    # Model that writes proposals (a stronger model than the chat one is recommended).
+    # Empty = use OPENAI_MODEL / GEMINI_MODEL. PROPOSAL_CRITIC_MODEL defaults to the chat model.
+    proposal_model: str = ""
+    proposal_critic_model: str = ""
+    proposal_llm_timeout_seconds: float = 120.0
 
     # Endpoint protection. JOBS_API_KEY guards /jobs/*; DEV_API_KEY guards /dev/simulate
     # whenever DEMO_CHAT_ENABLED=false (the public /chat demo page calls /dev/simulate).

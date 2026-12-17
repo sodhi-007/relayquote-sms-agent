@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.config import clear_settings_cache
-from app.db import Conversation, IntakeDocument, Job, Message, get_session_factory
+from app.db import Conversation, Handoff, IntakeDocument, Job, Message, Proposal, get_session_factory
 from app.rules import decrypt_phone
 from app.whatsapp_cloud import META_ROUTE_PREFIX
 from app.worker import run_pending_jobs
@@ -319,8 +319,27 @@ def test_filled_template_file_completes_intake(
         ]
         assert all(r["source"] == "document" for r in doc.intake_record["specific_requests"])
 
-    assert run_pending_jobs() == 1  # Phase 1 placeholder: the proposal job hands off to Angad
-    assert "Angad will send it to you personally" in _sent(graph)[-1]["text"]["body"]
+    assert run_pending_jobs() == 1  # the proposal agent sends the PDF, then the reply buttons
+    document, buttons = _sent(graph)[-2:]
+    assert document["type"] == "document" and document["to"] == USER_E164
+    assert document["document"]["link"].startswith("https://angadai.up.railway.app/proposal/")
+    assert document["document"]["link"].endswith(".pdf")
+    assert document["document"]["filename"].startswith("AAS-P-") and document["document"]["filename"].endswith("-v1.pdf")
+    assert "answering all 2 of your requests" in document["document"]["caption"]
+    assert buttons["type"] == "interactive"
+    titles = [b["reply"]["title"] for b in buttons["interactive"]["action"]["buttons"]]
+    assert titles == ["Accept", "Request changes", "Not interested"]
+    with get_session_factory()() as db:
+        conversation = db.scalar(select(Conversation))
+        assert conversation.workflow_step == "PROPOSAL_SENT"
+        proposal = db.scalars(select(Proposal)).one()
+        assert proposal.status == "SENT" and proposal.whatsapp_message_id
+
+    # Tapping a button arrives as its title text
+    _deliver(test_client, _payload("Not interested"))
+    assert "thank you for considering" in _sent(graph)[-1]["text"]["body"]
+    with get_session_factory()() as db:
+        assert db.scalars(select(Handoff)).one().reason == "PROPOSAL_DECLINED"
 
 
 def test_incomplete_template_asks_for_the_rest(
@@ -419,3 +438,24 @@ def test_download_media_fetches_url_then_file_with_token(monkeypatch: pytest.Mon
     responses[lookup] = httpx.Response(503, request=req)
     with pytest.raises(httpx.HTTPStatusError):  # transient: the worker retries
         download_media("MEDIA1", get_settings())
+
+
+def test_proposal_falls_back_to_a_link_when_the_pdf_cannot_be_made(
+    test_client: TestClient, graph: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.proposal_service import PdfUnavailable
+
+    def no_engine(*args: object, **kwargs: object) -> bytes:
+        raise PdfUnavailable("pango missing")
+
+    monkeypatch.setattr("app.proposal_service.render_proposal_pdf", no_engine)
+    _deliver(test_client, _payload("Hello"))
+    form_path = _intake_path(_sent(graph)[-1]["text"]["body"])
+    assert test_client.post(form_path, json=_INTAKE_PAYLOAD).status_code == 200
+    run_pending_jobs()
+
+    text, buttons = _sent(graph)[-2:]
+    assert text["type"] == "text" and "/proposal/" in text["text"]["body"]
+    assert buttons["type"] == "interactive"
+    with get_session_factory()() as db:
+        assert db.scalars(select(Proposal)).one().status == "SENT"

@@ -2,9 +2,9 @@
 
 A backend-first **AI-consulting client onboarding agent** built with **FastAPI**, **Pydantic v2**, **SQLAlchemy 2.0**, **PostgreSQL 16**, the **Meta WhatsApp Cloud API**, and optional **Twilio SMS / WhatsApp webhooks**.
 
-A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a link to a short intake form plus a downloadable Excel template. They send their business details back by form, by returning the filled template (or any `.xlsx`, `.docx`, `.pdf`, `.csv` or `.txt`) on WhatsApp, or by typing them in chat. The agent asks only for what's missing, then promises a tailored proposal **within 30 minutes** and queues a background job to draft it. Every specific thing the client asks for is kept as a numbered request (R1, R2, ...) for the proposal to answer.
+A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a link to a short intake form plus a downloadable Excel template. They send their business details back by form, by returning the filled template (or any `.xlsx`, `.docx`, `.pdf`, `.csv` or `.txt`) on WhatsApp, or by typing them in chat. The agent asks only for what's missing, then promises a tailored proposal **within 30 minutes**. A background proposal agent works out the use cases, answers every specific thing the client asked for (R1, R2, ...), has code calculate the prices, and sends the proposal as a PDF on WhatsApp with **Accept / Request changes / Not interested** buttons. Angad is only pulled in if the agent fails or the client replies to the proposal.
 
-**Build status:** Phase 0 (foundations) and Phase 1 (intake) are done. The automatic proposal agent is Phase 2; until it ships, the draft job hands the conversation to Angad with a polite message so the client is never left waiting.
+**Build status:** Phases 0 (foundations), 1 (intake) and 2 (automatic proposal) are done. Phase 3 automates negotiation, the scope lock and rejection; until then, any reply to a proposal is handed to Angad.
 
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
 - **Live Railway API:** https://api-production-7a272805.up.railway.app
@@ -15,7 +15,7 @@ A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a 
 ## Core Architecture
 
 > **Deterministic Python and SQL own conversation state, CASL opt-outs, `MessageSid` deduplication, PII redaction, message formatting, required-field checks, and every dollar calculation.**
-> The LLM only reads the client's text or document into a structured `IntakeRecord` (and, from Phase 2, drafts the proposal). Client documents are treated as data, never as instructions.
+> The LLM reads the client's text or document into a structured `IntakeRecord` and writes the proposal's words. It never sets a price, and its drafts must pass code checks before anything is sent. Client documents are treated as data, never as instructions.
 
 ```mermaid
 stateDiagram-v2
@@ -24,10 +24,28 @@ stateDiagram-v2
     INITIAL_CONTACT --> DRAFTING: Detailed first message or file with everything needed
     AWAITING_INTAKE --> AWAITING_INTAKE: Short reply -> reminder; partial intake -> "still need ..."
     AWAITING_INTAKE --> DRAFTING: Complete form, file or chat intake -> "within 30 minutes" + draft_proposal job
-    DRAFTING --> HANDED_OFF: Draft job fails or deadline passes -> client told, Angad emailed
+    DRAFTING --> PROPOSAL_SENT: Proposal agent -> PDF + summary + Accept / Request changes / Not interested
+    DRAFTING --> HANDED_OFF: No valid proposal by the 25-minute deadline -> client told, Angad emailed
+    PROPOSAL_SENT --> HANDED_OFF: Accept, decline or change request -> Angad (Phase 3 automates this)
     AWAITING_INTAKE --> HANDED_OFF: Asks for Angad / human, or frustrated
     DRAFTING --> HANDED_OFF: Asks for Angad / human, or frustrated
 ```
+
+### The proposal agent (`app/proposal_agent.py`)
+
+A fixed pipeline of focused AI steps with code checks between them, so timing is predictable and no guarantee can be skipped:
+
+| Step | Who | What |
+| --- | --- | --- |
+| A. Ground | Code | Top 6 catalog use cases for this client (`retrieve_use_cases`) |
+| B. Devise | AI (`PROPOSAL_MODEL`) | `ProposalDraft`: 2-4 use cases (catalog or new), one answer per request, deliverables, constraints. No prices shown or allowed. |
+| C. Check | Code (`app/proposal_checks.py`) | Every request answered exactly once, known components only, no amounts or absolute promises, length limits. Up to 2 AI repair rounds with the exact errors. |
+| E. Critic | AI (cheap model) | Does each answer really address its request? One repair round if not; a critic failure never blocks a valid draft. |
+| D. Price | Code (`calculate_proposal_pricing`) | Build fees split into Phase 1 and later phases, fixed-fee Discovery items, monthly running costs, retainer, out-of-range note. |
+| F. Render | Code (`app/proposal_service.py`) | A stored, versioned `proposals` row with an audit trail; `/proposal/{token}` page and `.pdf` (WeasyPrint). |
+| G. Send | Code | Only if the client is still opted in and waiting. WhatsApp gets the PDF + buttons; SMS gets the summary and link. |
+
+AI or network errors retry the job after 1, 3 and 9 minutes. A proposal is marked sent before delivery, so a retry never sends twice. Each request is marked **covered**, **covered with a condition** or **not feasible yet** (with an alternative).
 
 Conversations left in a state from the earlier instant-quote flow restart at the greeting with the new intake.
 
@@ -47,7 +65,8 @@ Conversations left in a state from the earlier instant-quote flow restart at the
   - Each submission is stored in `intake_documents` with its source, SHA-256 and extracted text. Newer answers fill gaps without erasing earlier ones.
   - Replying `DONE`, `STATUS` or `NEXT` repeats the latest prompt without changing state (useful after a missed delivery).
 - **Background jobs (`app/worker.py`, `app/proposal_agent.py`):** file reading and proposal drafting run outside the webhook, with retries and a deadline fallback that hands the client to Angad.
-- **Catalog & Pricing (`app/rag_analyzer.py`, `app/pricing_engine.py`):** 12 catalog use cases ranked by TF-IDF + tag overlap, and pure-Python pricing from `knowledge_base/tech_stack_pricing.yaml`. Both feed the Phase 2 proposal agent.
+- **Proposals (`app/proposal_service.py`, `app/web_forms.py`):** `GET /proposal/{token}` (web page) and `GET /proposal/{token}.pdf`. Links are unguessable tokens marked `noindex`; unsent or discarded proposals return 404.
+- **Catalog & Pricing (`app/rag_analyzer.py`, `app/pricing_engine.py`):** 12 catalog use cases ranked by TF-IDF + tag overlap, and pure-Python pricing from `knowledge_base/tech_stack_pricing.yaml`. The `proposal:` section there sets the Discovery item fee ($750), the normal build price range ($1,500-$25,000) and the individual/organization team-size cut-off.
 - **Privacy & message hygiene (`app/llm_client.py`, `app/rules.py`):**
   - PIPEDA PII-redacting structured JSON logs (phones, emails, postal codes, Fernet ciphertexts); phone numbers are never sent to the LLM.
   - Plain-text Markdown stripping, `<= 160` chars per reply, or `<= 320` when a link is included.
@@ -65,7 +84,7 @@ relayquote-sms-agent/
 ├── app/
 │   ├── config.py                  # pydantic-settings + DATABASE_URL normalization
 │   ├── db.py                      # Multi-tenant SQLAlchemy 2.0 models; runs Alembic on startup
-│   ├── migrations/                # Alembic migrations (0001 baseline, 0002 jobs, 0003 intake_documents)
+│   ├── migrations/                # Alembic migrations (0001 baseline, 0002 jobs, 0003 intake_documents, 0004 proposals)
 │   ├── schemas.py                 # Pydantic v2 contracts: IntakeRecord, forms, LLM outputs, pricing & APIs
 │   ├── rules.py                   # Phone norm/hash/mask/Fernet, PII logger, 160/320 SMS, handoff rules
 │   ├── llm_client.py              # Pooled httpx.Client + OpenAI / Gemini / MOCK_LLM=true
@@ -75,7 +94,10 @@ relayquote-sms-agent/
 │   ├── intake.py                  # Required fields, merging, request numbering, offline mock extractor
 │   ├── intake_docs.py             # xlsx / docx / pdf / csv / txt -> text
 │   ├── intake_jobs.py             # Background job: download a WhatsApp file, read it, extract intake
-│   ├── proposal_agent.py          # draft_proposal job (Phase 2 placeholder: falls back to Angad)
+│   ├── proposal_agent.py          # draft_proposal job: the A-G proposal pipeline and deadline fallback
+│   ├── proposal_checks.py         # Code checks every AI draft must pass
+│   ├── proposal_service.py        # Proposal versions, web page / PDF rendering, WhatsApp delivery
+│   ├── proposal_mock.py           # Offline stand-ins for the proposal AI steps (MOCK_LLM=true)
 │   ├── worker.py                  # Durable jobs table worker with retries and deadlines
 │   ├── notify.py                  # Email to Angad (SMTP)
 │   ├── ingest.py                  # Shared intake: MessageSid dedup, CASL gate, channel-aware proactive sends
@@ -88,11 +110,12 @@ relayquote-sms-agent/
 ├── tests/
 │   ├── test_pipeline.py           # Intake E2E (form & chat), pricing math, CASL, Twilio & PIPEDA tests
 │   ├── test_intake.py             # Document reading, required fields, merging, mock extractor
+│   ├── test_proposal.py           # Proposal checks, pricing, repair/critic rounds, retries, deadline, send guard
 │   ├── test_foundations.py        # Migrations, job worker, owner email, endpoint keys
 │   ├── test_prompt_replay.py      # DONE replays the current prompt without advancing state
 │   └── test_whatsapp_cloud.py     # Meta handshake, signatures, dedup, files & images, STOP, follow-ups
 ├── evals/
-│   ├── cases.json                 # 21 automated end-to-end scenarios
+│   ├── cases.json                 # 27 automated end-to-end scenarios
 │   ├── run_evals.py               # Deterministic + optional LLM-as-a-judge runner
 │   └── REPORT.md                  # Auto-generated scorecard
 ├── Dockerfile                     # python:3.12-slim container (no railway.json / railway.toml)
@@ -106,7 +129,7 @@ relayquote-sms-agent/
 
 ### Try the conversation on your phone
 
-Open the [live web chat](https://api-production-7a272805.up.railway.app/chat) and send `Hello`. Open the form link and submit it, or tap **Send sample business details** to type them in chat instead. Either way the agent confirms your proposal is on its way, or lists the fields it still needs. On WhatsApp you can also send the filled-in template file back.
+Open the [live web chat](https://api-production-7a272805.up.railway.app/chat) and send `Hello`. Open the form link and submit it, or tap **Send sample business details** to type them in chat instead. Either way the agent confirms your proposal is on its way, or lists the fields it still needs. A few seconds later, send `DONE` to get the proposal link (the web chat doesn't push messages; WhatsApp and SMS do). On WhatsApp you can also send the filled-in template file back.
 
 The live deployment runs the version before Phase 1 until it is redeployed.
 
@@ -144,7 +167,7 @@ cp .env.example .env
 # 3. Run unit & integration tests (offline MOCK_LLM=true)
 MOCK_LLM=true pytest -v
 
-# 4. Run 21-case evaluation harness -> writes evals/REPORT.md
+# 4. Run 27-case evaluation harness -> writes evals/REPORT.md
 MOCK_LLM=true python evals/run_evals.py
 
 # 5. Start API server & test interactively via CLI
@@ -172,7 +195,8 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | `DEMO_CHAT_ENABLED` / `DEV_API_KEY` | `/dev/simulate` is open while the demo chat is enabled (default). Set `DEMO_CHAT_ENABLED=false` to require `DEV_API_KEY`. |
 | `WORKER_ENABLED` / `WORKER_POLL_SECONDS` | Background job worker thread inside the app (default on, polls every 5 s). |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` / `OWNER_EMAIL` | Email to Angad on handoffs, including proposal fallbacks with the client's intake summary. Off until `SMTP_HOST` and `OWNER_EMAIL` are set. |
-| `PORTFOLIO_URL` / `PROPOSAL_DEADLINE_MIN` | Proposal agent settings (portfolio link; minutes before falling back to Angad). |
+| `PORTFOLIO_URL` / `PROPOSAL_DEADLINE_MIN` | Portfolio link in proposals (left out when empty); minutes before falling back to Angad (default 25). |
+| `PROPOSAL_MODEL` / `PROPOSAL_CRITIC_MODEL` | Model that writes proposals (a stronger one than the chat model is recommended) and the critic model. Empty = `OPENAI_MODEL` / `GEMINI_MODEL`. |
 
 ### Database migrations and background jobs
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from xml.etree import ElementTree
 
 import pytest
 from fastapi.testclient import TestClient
+from pypdf import PdfReader
 from sqlalchemy import func, select
 from twilio.request_validator import RequestValidator
 
@@ -24,6 +26,7 @@ from app.db import (
     IntakeDocument,
     Job,
     Message,
+    Proposal,
     Quote,
     RequirementsSubmission,
     configure_database,
@@ -82,6 +85,7 @@ def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if external_db:
         with get_session_factory()() as session:
             session.query(Job).delete()
+            session.query(Proposal).delete()
             session.query(IntakeDocument).delete()
             session.query(Quote).delete()
             session.query(RequirementsSubmission).delete()
@@ -226,7 +230,7 @@ def _intake_path(reply: str) -> str:
     return re.search(r"/intake/[\w-]+", reply).group()
 
 
-def test_form_intake_queues_proposal_then_falls_back_to_angad(test_client: TestClient) -> None:
+def test_form_intake_produces_a_proposal(test_client: TestClient) -> None:
     phone = "+14165550201"
 
     hello = test_client.post("/dev/simulate", json={"phone": phone, "body": "Hello"}).json()
@@ -274,18 +278,48 @@ def test_form_intake_queues_proposal_then_falls_back_to_angad(test_client: TestC
     note = test_client.post("/dev/simulate", json={"phone": phone, "body": "Also we use Slack"}).json()
     assert note["workflow_step"] == "DRAFTING" and note["llm_called"] is False
 
-    # Phase 1: the proposal agent isn't built yet, so the job hands the client to Angad
+    # The proposal agent drafts, checks, prices and publishes the proposal
     assert run_pending_jobs() == 1
     with get_session_factory()() as db:
         conv = db.scalar(select(Conversation).where(Conversation.form_token == token))
-        assert conv.workflow_step == "HANDED_OFF"
+        assert conv.workflow_step == "PROPOSAL_SENT"
         assert conv.collected_fields["intake_notes"] == ["Also we use Slack"]
+        proposal = db.scalars(select(Proposal)).one()
+        assert proposal.status == "SENT" and proposal.version == 1 and proposal.sent_at is not None
+        assert [r["id"] for r in proposal.requests] == ["R1", "R2"]
+        assert sorted(c["request_id"] for c in proposal.draft["request_coverage"]) == ["R1", "R2"]
+        assert proposal.pricing["total_build_usd"] > 0
+        assert any(i["item"] == "Canadian Data Residency Hardening" for i in proposal.pricing["build_items"])
+        assert proposal.audit["rounds"][0] == {"step": "devise", "errors": []}
+        proposal_token = proposal.token
+
+    replay = test_client.post("/dev/simulate", json={"phone": phone, "body": "DONE"}).json()
+    assert replay["workflow_step"] == "PROPOSAL_SENT"
+    assert f"/proposal/{proposal_token}" in replay["reply"] and "answering all 2 of your requests" in replay["reply"]
+    assert len(replay["reply"]) <= 320 and replay["reply"].endswith(proposal_token)
+
+    page = test_client.get(f"/proposal/{proposal_token}")
+    assert page.status_code == 200 and page.headers["x-robots-tag"] == "noindex"
+    assert "Your requests" in page.text and "Patient data must stay in Canada" in page.text
+    assert "Covered, with a condition" in page.text and "Download PDF" in page.text
+    pdf = test_client.get(f"/proposal/{proposal_token}.pdf")
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+    pdf_text = "".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf.content)).pages)
+    assert "R1" in pdf_text and "R2" in pdf_text and "Phase 1 subtotal" in pdf_text
+    assert test_client.get("/proposal/not-a-real-token").status_code == 404
+
+    # Phase 2 interim: replies to the proposal go to Angad
+    for small_talk in ("Hello", "thanks!", "ok"):
+        hi = test_client.post("/dev/simulate", json={"phone": phone, "body": small_talk}).json()
+        assert hi["workflow_step"] == "PROPOSAL_SENT", small_talk
+        assert f"/proposal/{proposal_token}" in hi["reply"] and "Request changes" in hi["reply"]
+    ask = test_client.post("/dev/simulate", json={"phone": phone, "body": "Request changes"}).json()
+    assert ask["workflow_step"] == "PROPOSAL_SENT" and "What would you like to change" in ask["reply"]
+    accepted = test_client.post("/dev/simulate", json={"phone": phone, "body": "Accept"}).json()
+    assert accepted["handed_off"] is True and accepted["handoff_reason"] == "PROPOSAL_ACCEPTED"
+    with get_session_factory()() as db:
         handoff = db.scalars(select(Handoff)).one()
-        assert handoff.reason == "PROPOSAL_FAILOVER"
-        assert "R2. Patient data must stay in Canada" in handoff.summary
-        assert "Also we use Slack" in handoff.summary
-    after = test_client.post("/dev/simulate", json={"phone": phone, "body": "Any update?"}).json()
-    assert after["handed_off"] is True and "Angad" in after["reply"]
+        assert proposal_token in handoff.summary and "Client wrote: Accept" in handoff.summary
 
 
 def test_chat_text_intake_asks_only_for_missing_fields(test_client: TestClient) -> None:

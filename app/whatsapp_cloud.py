@@ -27,6 +27,8 @@ GRAPH_BASE_URL = "https://graph.facebook.com"
 # Prefix stored (encrypted) in conversations.phone_encrypted so proactive sends know the channel.
 META_ROUTE_PREFIX = "meta-wa:"
 MAX_TEXT_CHARS = 4096
+MAX_CAPTION_CHARS = 1024
+MAX_INTERACTIVE_BODY_CHARS = 1024
 _MAX_MESSAGE_ID_CHARS = 128  # messages.message_sid column width
 
 
@@ -180,35 +182,20 @@ def parse_inbound_messages(
     return parsed
 
 
-def send_whatsapp_text(
-    recipient: str, body: str, settings: Optional[Settings] = None
-) -> Optional[str]:
-    """Send a free-form text (valid inside the 24h customer service window). Returns the wamid."""
-    cfg = settings or get_settings()
-    if not cfg.whatsapp_cloud_enabled or not recipient or not body:
+def _post_message(recipient: str, payload: dict[str, Any], cfg: Settings) -> Optional[str]:
+    """POST one message to the Graph API. Returns the wamid, or None (logged) on failure."""
+    if not cfg.whatsapp_cloud_enabled or not recipient:
         return None
-
     url = (
         f"{GRAPH_BASE_URL}/{cfg.whatsapp_graph_api_version.strip()}/"
         f"{cfg.whatsapp_phone_number_id.strip()}/messages"
     )
-    text = body[:MAX_TEXT_CHARS]
-    payload: dict[str, Any] = {
-        "messaging_product": "whatsapp",
-        "recipient_type": "individual",
-        "type": "text",
-        "text": {"body": text, "preview_url": "http://" in text or "https://" in text},
-    }
+    body: dict[str, Any] = {"messaging_product": "whatsapp", "recipient_type": "individual", **payload}
     # Phone numbers go in `to`; business-scoped user IDs (e.g. "US.1349...") go in `recipient`.
-    payload["to" if recipient.startswith("+") else "recipient"] = recipient
+    body["to" if recipient.startswith("+") else "recipient"] = recipient
 
     try:
-        response = get_http_client().post(
-            url,
-            json=payload,
-            headers={"Authorization": f"Bearer {cfg.whatsapp_access_token.strip()}"},
-            timeout=10.0,
-        )
+        response = get_http_client().post(url, json=body, headers=_graph_headers(cfg), timeout=10.0)
     except httpx.HTTPError as exc:
         logger.warning(
             "WhatsApp Cloud API request failed",
@@ -227,7 +214,7 @@ def send_whatsapp_text(
             "WhatsApp Cloud API rejected outbound message",
             extra={
                 "event": "whatsapp_send_failed",
-                "detail": f"http={response.status_code} meta_error_code={error_code}",
+                "detail": f"type={payload.get('type')} http={response.status_code} meta_error_code={error_code}",
                 "llm_called": False,
             },
         )
@@ -239,6 +226,62 @@ def send_whatsapp_text(
     except (ValueError, AttributeError, IndexError):
         wamid = ""
     return _safe_message_id(wamid) if wamid else f"WA-OUT-{uuid.uuid4().hex}"
+
+
+def send_whatsapp_text(
+    recipient: str, body: str, settings: Optional[Settings] = None
+) -> Optional[str]:
+    """Send a free-form text (valid inside the 24h customer service window). Returns the wamid."""
+    cfg = settings or get_settings()
+    if not body:
+        return None
+    text = body[:MAX_TEXT_CHARS]
+    payload = {
+        "type": "text",
+        "text": {"body": text, "preview_url": "http://" in text or "https://" in text},
+    }
+    return _post_message(recipient, payload, cfg)
+
+
+def send_whatsapp_document(
+    recipient: str,
+    link: str,
+    filename: str,
+    caption: str = "",
+    settings: Optional[Settings] = None,
+) -> Optional[str]:
+    """Send a file by public HTTPS link (Meta downloads it). Returns the wamid."""
+    cfg = settings or get_settings()
+    if not link.startswith("https://"):
+        return None  # Meta can only fetch public HTTPS links
+    document: dict[str, Any] = {"link": link, "filename": filename[:240]}
+    if caption:
+        document["caption"] = caption[:MAX_CAPTION_CHARS]
+    return _post_message(recipient, {"type": "document", "document": document}, cfg)
+
+
+def send_whatsapp_buttons(
+    recipient: str,
+    body: str,
+    buttons: list[tuple[str, str]],
+    settings: Optional[Settings] = None,
+) -> Optional[str]:
+    """Send up to 3 reply buttons as (id, title) pairs. A tap comes back as the title text."""
+    cfg = settings or get_settings()
+    payload = {
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": body[:MAX_INTERACTIVE_BODY_CHARS]},
+            "action": {
+                "buttons": [
+                    {"type": "reply", "reply": {"id": bid[:256], "title": title[:20]}}
+                    for bid, title in buttons[:3]
+                ]
+            },
+        },
+    }
+    return _post_message(recipient, payload, cfg)
 
 
 def _graph_headers(cfg: Settings) -> dict[str, str]:
