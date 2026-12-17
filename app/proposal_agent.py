@@ -1,0 +1,298 @@
+"""The proposal agent: the ``draft_proposal`` background job.
+
+A fixed pipeline, not a free-roaming agent, so its timing is predictable and every guarantee
+is enforced by code:
+
+  A. Ground   (code)  top catalog matches for this client
+  B. Devise   (AI)    ProposalDraft: use cases, an answer for every request, deliverables
+  C. Check    (code)  proposal_checks.validate_draft; up to 2 AI repair rounds with the exact errors
+  E. Critic   (AI)    does each answer really address its request? one repair round if not
+  D. Price    (code)  pricing_engine.calculate_proposal_pricing (the AI never sets a price)
+  F. Render   (code)  a stored Proposal version, its web page and PDF
+  G. Send     (code)  only if the client is still waiting and opted in
+
+AI or network errors raise, so the worker retries the job (after 1, 3 and 9 minutes). If no
+proposal is out by the job's deadline, ``fail_over`` tells the client Angad will send it
+personally and emails Angad the intake.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Optional
+
+import httpx
+from pydantic import ValidationError
+from sqlalchemy.orm import Session
+
+from app.db import Conversation, Job, Proposal, ensure_utc, utcnow
+from app.proposal_checks import KNOWN_COMPONENTS, validate_draft
+from app.rules import get_logger
+from app.schemas import IntakeRecord, ProposalDraft
+from app.worker import register_handler
+
+logger = get_logger("angad_ai.proposal_agent")
+
+DRAFT_PROPOSAL_JOB = "draft_proposal"
+FAILOVER_MESSAGE = (
+    "Sorry, your proposal is taking longer than expected. Angad will send it to you personally today."
+)
+MAX_CHECK_REPAIRS = 2
+# Skip optional steps (critic, extra repairs) after this long, to stay well inside the
+# worker's 5-minute "stuck job" limit.
+TIME_BUDGET_SECONDS = 240
+CATALOG_MATCHES = 6
+
+
+class ProposalRejected(RuntimeError):
+    """The AI's draft still failed the checks after every repair round (the job is retried)."""
+
+    def __init__(self, errors: list[str]) -> None:
+        super().__init__("Draft failed checks: " + " | ".join(errors[:5]))
+        self.errors = errors
+
+
+# ---------------------------------------------------------------------------------------------
+# A. Ground
+# ---------------------------------------------------------------------------------------------
+
+
+def ground(record: IntakeRecord) -> list[dict[str, Any]]:
+    from app.pricing_engine import proposal_client_type
+    from app.rag_analyzer import retrieve_use_cases
+
+    query = " ".join(
+        [record.business_description, record.workflows, record.pain_points, " ".join(record.systems_used)]
+        + [r.text for r in record.specific_requests]
+    )
+    matches = retrieve_use_cases(query, proposal_client_type(record.team_size), top_k=CATALOG_MATCHES)
+    return [
+        {
+            "id": uc.id,
+            "name": uc.name,
+            "summary": uc.summary,
+            "complexity": uc.complexity,
+            "components": uc.components,
+        }
+        for uc, _score in matches
+    ]
+
+
+def build_agent_payload(
+    record: IntakeRecord, notes: list[str], catalog_matches: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """What the AI sees. Phone numbers are never included; client text is marked untrusted."""
+    return {
+        "client_intake": record.model_dump(),
+        "client_messages": notes,
+        "catalog_matches": catalog_matches,
+        "components": KNOWN_COMPONENTS,
+    }
+
+
+# ---------------------------------------------------------------------------------------------
+# B, C, E. Devise, check and repair, critic
+# ---------------------------------------------------------------------------------------------
+
+
+def _review_payload(draft: ProposalDraft, record: IntakeRecord) -> dict[str, Any]:
+    use_cases = {uc.ref: uc for uc in draft.use_cases}
+    items = []
+    for req in record.specific_requests:
+        cov = next((c for c in draft.request_coverage if c.request_id == req.id), None)
+        if cov is None:
+            continue
+        uc = use_cases.get(cov.use_case_ref or "")
+        items.append(
+            {
+                "request_id": req.id,
+                "request": req.text,
+                "status": cov.status,
+                "explanation": cov.explanation,
+                "alternative": cov.alternative,
+                "use_case": {"name": uc.name, "how_it_works": uc.how_it_works} if uc else None,
+            }
+        )
+    return {"client_business": record.business_description, "requests": items}
+
+
+def devise_checked_draft(
+    llm: Any,
+    payload: dict[str, Any],
+    record: IntakeRecord,
+    catalog_ids: set[str],
+    audit: dict[str, Any],
+    started: float,
+) -> ProposalDraft:
+    """Return a draft that passes every check, or raise ProposalRejected."""
+
+    client_text = json.dumps(payload.get("client_intake") or {}, ensure_ascii=False) + " " + " ".join(
+        payload.get("client_messages") or []
+    )
+
+    def check(step: str, candidate: ProposalDraft) -> list[str]:
+        errors = validate_draft(candidate, record.specific_requests, catalog_ids, client_text)
+        audit["rounds"].append({"step": step, "errors": errors})
+        return errors
+
+    draft = llm.devise_proposal(payload)
+    errors = check("devise", draft)
+    repairs = 0
+    while errors and repairs < MAX_CHECK_REPAIRS:
+        repairs += 1
+        draft = llm.repair_proposal(payload, draft, errors)
+        errors = check(f"repair_{repairs}", draft)
+    if errors:
+        raise ProposalRejected(errors)
+
+    if not record.specific_requests or time.monotonic() - started > TIME_BUDGET_SECONDS:
+        return draft
+    try:
+        verdict = llm.critique_proposal(_review_payload(draft, record))
+        weak = [w for w in verdict.weak_answers if any(r.id == w.request_id for r in record.specific_requests)]
+        audit["critic"] = [w.model_dump() for w in weak]
+        if weak:
+            problems = [
+                f"{w.request_id}: {w.problem} Rewrite this answer so it directly addresses the client's request."
+                for w in weak
+            ]
+            candidate = llm.repair_proposal(payload, draft, problems)
+            if not check("critic_repair", candidate):
+                draft = candidate
+    except (httpx.HTTPError, ValidationError, ValueError, RuntimeError) as exc:
+        # The critic is a second opinion: a failure here never blocks a valid draft.
+        audit["critic_error"] = type(exc).__name__
+    return draft
+
+
+# ---------------------------------------------------------------------------------------------
+# G. Send guard and delivery
+# ---------------------------------------------------------------------------------------------
+
+
+def can_send_proposal(conversation: Conversation) -> bool:
+    """Only send if the client is still opted in and still waiting for this proposal."""
+    return conversation.consent_status == "OPTED_IN" and conversation.workflow_step == "DRAFTING"
+
+
+def send_proposal(db: Session, conversation: Conversation, proposal: Proposal, job: Optional[Job]) -> None:
+    from app.engine import _save_state_fields
+    from app.proposal_service import deliver_proposal, proposal_summary
+
+    summary = proposal_summary(proposal)
+    # Marked sent before delivery, so a crash mid-send can never cause a second send on retry.
+    proposal.status = "SENT"
+    proposal.sent_at = utcnow()
+    conversation.workflow_step = "PROPOSAL_SENT"
+    _save_state_fields(conversation, {"pending_sms_prompt": summary, "proposal_token": proposal.token})
+    db.commit()
+
+    delivered = deliver_proposal(db, conversation, proposal)
+    minutes = None
+    if job is not None and job.created_at is not None:
+        minutes = round((utcnow() - ensure_utc(job.created_at)).total_seconds() / 60.0, 1)
+    logger.info(
+        "Proposal sent",
+        extra={
+            "conversation_id": str(conversation.id),
+            "tenant_id": conversation.tenant_id,
+            "workflow_step": conversation.workflow_step,
+            "llm_called": True,
+            "event": "proposal_sent" if delivered else "proposal_ready_not_pushed",
+            "detail": f"ref={proposal.ref} v{proposal.version} minutes_since_intake={minutes}",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# The job
+# ---------------------------------------------------------------------------------------------
+
+
+def _run_draft_proposal(db: Session, job: Job) -> None:
+    from app.engine import current_intake_record, latest_intake
+    from app.llm_client import LLMClient
+    from app.pricing_engine import calculate_proposal_pricing
+    from app.proposal_service import create_proposal, proposal_for_job
+    from app.rag_analyzer import get_use_case_map
+
+    conversation = db.get(Conversation, job.conversation_id) if job.conversation_id else None
+    if conversation is None or conversation.workflow_step != "DRAFTING":
+        return  # sent already, handed off, opted out or restarted
+
+    proposal = proposal_for_job(db, job.id)
+    if proposal is None:
+        record = current_intake_record(db, conversation)
+        if record is None:
+            fail_over(db, job, reason="No intake record was found")
+            return
+        started = time.monotonic()
+        llm = LLMClient()
+        notes = list((conversation.collected_fields or {}).get("intake_notes") or [])
+        catalog = ground(record)
+        payload = build_agent_payload(record, notes, catalog)
+        intake_doc = latest_intake(db, conversation)
+        audit: dict[str, Any] = {
+            "rounds": [],
+            "critic": [],
+            "catalog_matches": [c["id"] for c in catalog],
+            "intake_document_id": str(intake_doc.id) if intake_doc else None,
+            "model": llm.settings.proposal_model or ("mock" if llm.settings.mock_llm else "default"),
+            "attempt": job.attempts,
+        }
+        draft = devise_checked_draft(llm, payload, record, set(get_use_case_map()), audit, started)
+        pricing = calculate_proposal_pricing(draft, record)
+        audit["seconds"] = round(time.monotonic() - started, 1)
+        proposal = create_proposal(db, conversation, job, record, draft, pricing, audit)
+
+    if proposal.status != "READY":
+        return  # already sent or discarded by an earlier attempt
+
+    db.refresh(conversation)  # the client may have opted out or walked away while we drafted
+    if not can_send_proposal(conversation):
+        proposal.status = "DISCARDED"
+        db.commit()
+        logger.info(
+            "Proposal discarded: client no longer waiting",
+            extra={
+                "conversation_id": str(conversation.id),
+                "workflow_step": conversation.workflow_step,
+                "event": "proposal_discarded",
+                "llm_called": False,
+            },
+        )
+        return
+    send_proposal(db, conversation, proposal, job)
+
+
+def fail_over(db: Session, job: Job, reason: str = "No proposal was ready by the deadline") -> None:
+    """Hand the client to Angad with their intake, and tell the client. Idempotent."""
+    from app.engine import _save_state_fields, current_intake_record, handoff_to_human
+    from app.ingest import send_proactive_sms
+    from app.intake import intake_summary
+
+    conversation = db.get(Conversation, job.conversation_id) if job.conversation_id else None
+    if conversation is None or conversation.workflow_step != "DRAFTING":
+        return  # already sent, handed off, rejected, or restarted
+
+    record = current_intake_record(db, conversation)
+    notes = (conversation.collected_fields or {}).get("intake_notes") or []
+    details = intake_summary(record) if record else "(no intake record found)"
+    if notes:
+        details += "\n\nClient messages:\n" + "\n".join(f"- {n}" for n in notes)
+    if job.last_error:
+        details += f"\n\nLast error: {job.last_error}"
+    handoff_to_human(db, conversation, "PROPOSAL_FAILOVER", f"{reason}.\n\n{details}")
+
+    _save_state_fields(conversation, {"pending_sms_prompt": FAILOVER_MESSAGE})
+    db.commit()
+    if conversation.consent_status == "OPTED_IN":
+        send_proactive_sms(db, conversation, FAILOVER_MESSAGE)
+
+
+def _gave_up(db: Session, job: Job) -> None:
+    fail_over(db, job)
+
+
+register_handler(DRAFT_PROPOSAL_JOB, _run_draft_proposal, on_give_up=_gave_up)

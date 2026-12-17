@@ -5,14 +5,19 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
 from sqlalchemy import (
     JSON,
     Boolean,
+    Connection,
     DateTime,
     Engine,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -67,6 +72,7 @@ class Conversation(Base):
     phone_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     phone_masked: Mapped[str] = mapped_column(String(32), nullable=False, default="***")
     phone_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    twilio_from_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     consent_status: Mapped[str] = mapped_column(String(32), nullable=False, default="OPTED_IN")
     consent_updated_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -227,6 +233,120 @@ class Quote(Base):
     conversation: Mapped[Conversation] = relationship(back_populates="quotes")
 
 
+class Job(Base):
+    """Durable background job (proposal drafting, owner emails). Claimed by app.worker."""
+
+    __tablename__ = "jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="queued"
+    )  # queued | running | done | failed
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    run_after: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    __table_args__ = (Index("ix_jobs_status_run_after", "status", "run_after"),)
+
+
+
+class IntakeDocument(Base):
+    """One intake submission (form, WhatsApp file or chat text) and the merged record after it.
+
+    Raw file bytes are never stored: only the extracted text (capped) and the structured record.
+    """
+
+    __tablename__ = "intake_documents"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    source: Mapped[str] = mapped_column(String(32), nullable=False)  # form | whatsapp_file | text
+    mime_type: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    extracted_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    intake_record: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    missing_fields: Mapped[list[str]] = mapped_column(JSONBType, nullable=False, default=list)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class Proposal(Base):
+    """One proposal version sent (or about to be sent) to a client.
+
+    Sent versions are never edited: a revision is a new row with the next version number.
+    ``audit`` keeps the check results, repair rounds, critic notes and timings so every
+    automatically sent proposal can be reviewed later.
+    """
+
+    __tablename__ = "proposals"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "version", name="uq_proposals_conversation_version"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # The job that produced it: a retried job finds its proposal instead of making a second one.
+    job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), nullable=True, unique=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # READY -> SENT, or DISCARDED if the client opted out / walked away while it was drafted.
+    # Phase 3 adds SUPERSEDED, ACCEPTED and REJECTED.
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="READY")
+    token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    ref: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    business_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
+    requests: Mapped[list[dict[str, Any]]] = mapped_column(JSONBType, nullable=False, default=list)
+    draft: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    pricing: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    audit: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    whatsapp_message_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 _engine: Optional[Engine] = None
 _session_factory: Optional[sessionmaker[Session]] = None
 
@@ -267,14 +387,26 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+BASELINE_REVISION = "0001"
+_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+
+def _alembic_config(connection: Connection) -> AlembicConfig:
+    cfg = AlembicConfig()
+    cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
+    cfg.attributes["connection"] = connection
+    return cfg
+
+
 def _ensure_conversation_columns(engine: Engine) -> None:
-    """Idempotently add new nullable columns to an existing conversations table (e.g. live Railway Postgres)."""
+    """Bring a pre-Alembic conversations table (live Railway Postgres) up to the 0001 baseline."""
     inspector = inspect(engine)
     if not inspector.has_table("conversations"):
         return
     existing = {col["name"] for col in inspector.get_columns("conversations")}
     additions = [
         ("phone_encrypted", "TEXT"),
+        ("twilio_from_encrypted", "TEXT"),
         ("client_type", "VARCHAR(32)"),
         ("form_token", "VARCHAR(64)"),
         ("quote_token", "VARCHAR(64)"),
@@ -286,9 +418,15 @@ def _ensure_conversation_columns(engine: Engine) -> None:
 
 
 def init_db() -> None:
+    """Apply Alembic migrations. A database created before Alembic is stamped at the baseline first."""
     engine = get_engine()
-    Base.metadata.create_all(bind=engine)
-    _ensure_conversation_columns(engine)
+    inspector = inspect(engine)
+    if not inspector.has_table("alembic_version") and inspector.has_table("conversations"):
+        _ensure_conversation_columns(engine)
+        with engine.begin() as conn:
+            alembic_command.stamp(_alembic_config(conn), BASELINE_REVISION)
+    with engine.begin() as conn:
+        alembic_command.upgrade(_alembic_config(conn), "head")
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from typing import Optional
@@ -13,9 +14,9 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client as TwilioRestClient
 
 from app.config import Settings, get_settings
-from app.db import Conversation, Handoff, Message, utcnow
+from app.db import Conversation, Handoff, Message, ensure_utc, utcnow
 from app.engine import (
-    build_form_url,
+    build_intake_url,
     build_opt_in_resume_reply,
     build_quote_url,
     process_conversation_turn,
@@ -23,14 +24,15 @@ from app.engine import (
 from app.llm_client import LLMClient
 from app.rules import (
     decrypt_phone,
-    encrypt_phone,
+    encrypt_twilio_address,
     format_sms,
     format_sms_auto,
     get_logger,
     hash_phone,
     mask_phone,
 )
-from app.schemas import SimulateResponse
+from app.schemas import ChatHistoryItem, ChatHistoryResponse, InboundMedia, SimulateResponse
+from app.whatsapp_cloud import META_ROUTE_PREFIX, send_whatsapp_text
 
 logger = get_logger("angad_ai.ingest")
 
@@ -64,38 +66,52 @@ def send_proactive_sms(
     *,
     settings: Optional[Settings] = None,
 ) -> bool:
-    """Optionally trigger an outbound Twilio REST SMS after web form submission (never logs raw phone)."""
+    """Push the next prompt after web form submission on the user's latest verified channel.
+
+    Meta WhatsApp Cloud API routes are used when the last inbound message came through
+    /webhooks/whatsapp; otherwise the signed Twilio route is used. Never logs raw phone numbers.
+    """
     cfg = settings or get_settings()
     if conversation.consent_status != "OPTED_IN":
         return False
-    if not cfg.proactive_sms_enabled or not conversation.phone_encrypted:
-        return False
 
-    to_number = decrypt_phone(conversation.phone_encrypted, cfg)
-    if not to_number:
+    to_address = decrypt_phone(conversation.phone_encrypted, cfg)
+    if not to_address:
         return False
-
-    from_number = cfg.twilio_from_number.strip()
-    if to_number.startswith("whatsapp:") and not from_number.startswith("whatsapp:"):
-        from_number = f"whatsapp:{from_number}"
 
     safe_body = format_sms_auto(body)
-    try:
-        twilio_client = TwilioRestClient(cfg.twilio_account_sid, cfg.twilio_auth_token)
-        sent = twilio_client.messages.create(to=to_number, from_=from_number, body=safe_body)
-        msg_sid = getattr(sent, "sid", None) or f"OUT-{uuid.uuid4().hex}"
-    except Exception:
-        logger.warning(
-            "Proactive Twilio REST SMS failed; falling back to DONE instruction",
-            extra={
-                "conversation_id": str(conversation.id),
-                "tenant_id": conversation.tenant_id,
-                "workflow_step": conversation.workflow_step,
-                "llm_called": False,
-                "event": "proactive_sms_failed",
-            },
-        )
-        return False
+    failure_extra = {
+        "conversation_id": str(conversation.id),
+        "tenant_id": conversation.tenant_id,
+        "workflow_step": conversation.workflow_step,
+        "llm_called": False,
+        "event": "proactive_sms_failed",
+    }
+
+    if to_address.startswith(META_ROUTE_PREFIX):
+        msg_sid = send_whatsapp_text(to_address[len(META_ROUTE_PREFIX) :], safe_body, settings=cfg)
+        if not msg_sid:
+            logger.warning(
+                "Proactive WhatsApp Cloud message failed; falling back to DONE instruction",
+                extra=failure_extra,
+            )
+            return False
+    else:
+        if not cfg.proactive_sms_enabled:
+            return False
+        from_number = decrypt_phone(conversation.twilio_from_encrypted, cfg)
+        if not from_number:
+            return False
+        try:
+            twilio_client = TwilioRestClient(cfg.twilio_account_sid, cfg.twilio_auth_token)
+            sent = twilio_client.messages.create(to=to_address, from_=from_number, body=safe_body)
+            msg_sid = getattr(sent, "sid", None) or f"OUT-{uuid.uuid4().hex}"
+        except Exception:
+            logger.warning(
+                "Proactive Twilio REST SMS failed; falling back to DONE instruction",
+                extra=failure_extra,
+            )
+            return False
 
     db.add(
         Message(
@@ -144,7 +160,6 @@ def _get_or_create_conversation(
     tenant_id: str,
     phone_hash: str,
     phone_masked: str,
-    phone_encrypted: str,
 ) -> Conversation:
     conv = db.scalar(
         select(Conversation).where(
@@ -153,16 +168,12 @@ def _get_or_create_conversation(
         )
     )
     if conv is not None:
-        if not conv.phone_encrypted and phone_encrypted:
-            conv.phone_encrypted = phone_encrypted
-            db.commit()
         return conv
 
     conv = Conversation(
         tenant_id=tenant_id,
         phone_hash=phone_hash,
         phone_masked=phone_masked,
-        phone_encrypted=phone_encrypted,
         consent_status="OPTED_IN",
         workflow_step="INITIAL_CONTACT",
         collected_fields={},
@@ -200,11 +211,7 @@ def _build_response(
     if handed_off and handoff_reason is None:
         handoff_reason = _latest_handoff_reason(db, conversation.id)
 
-    form_url = (
-        build_form_url(conversation.client_type or "individual", conversation.form_token, cfg)
-        if conversation.form_token
-        else None
-    )
+    form_url = build_intake_url(conversation.form_token, cfg) if conversation.form_token else None
     quote_url = build_quote_url(conversation.quote_token, cfg) if conversation.quote_token else None
 
     return SimulateResponse(
@@ -227,6 +234,64 @@ def _build_response(
     )
 
 
+MAX_CHAT_HISTORY_ITEMS = 200
+
+
+def simulated_chat_history(
+    db: Session, phone: str, *, tenant_id: Optional[str] = None, settings: Optional[Settings] = None
+) -> ChatHistoryResponse:
+    """The web chat's past messages, plus each proposal at the moment it was sent.
+
+    Only simulated (web chat) conversations can be read: the phone is hashed with the simulator
+    salt, so a real WhatsApp or SMS number never matches.
+    """
+    from app.db import IntakeDocument, Proposal
+    from app.engine import ACK_MESSAGE, missing_fields_message
+    from app.proposal_service import proposal_summary
+
+    cfg = settings or get_settings()
+    resolved_tenant = (tenant_id or cfg.default_tenant_id).strip() or cfg.default_tenant_id
+    p_hash = hash_phone(phone, f"simulator:{cfg.phone_hash_salt}")
+    conv = db.scalar(
+        select(Conversation).where(Conversation.tenant_id == resolved_tenant, Conversation.phone_hash == p_hash)
+    )
+    if conv is None:
+        return ChatHistoryResponse(workflow_step="INITIAL_CONTACT", consent_status="OPTED_IN")
+
+    items = [
+        ChatHistoryItem(
+            role="user" if m.direction == "INBOUND" else "agent", text=m.body, at=ensure_utc(m.created_at)
+        )
+        for m in db.scalars(select(Message).where(Message.conversation_id == conv.id))
+    ]
+    sent = db.scalars(
+        select(Proposal).where(Proposal.conversation_id == conv.id, Proposal.sent_at.is_not(None))
+    )
+    items += [
+        ChatHistoryItem(role="proposal", text=proposal_summary(p, cfg), at=ensure_utc(p.sent_at)) for p in sent
+    ]
+    # A web form submitted in another tab is answered on the client's channel, and a web chat has
+    # none, so rebuild that reply here: the list of missing fields, or the confirmation.
+    forms = db.scalars(
+        select(IntakeDocument).where(IntakeDocument.conversation_id == conv.id, IntakeDocument.source == "form")
+    )
+    items += [
+        ChatHistoryItem(
+            role="agent",
+            text=missing_fields_message(conv, doc.missing_fields, cfg) if doc.missing_fields else ACK_MESSAGE,
+            at=ensure_utc(doc.received_at),
+        )
+        for doc in forms
+    ]
+    items.sort(key=lambda item: item.at)
+    return ChatHistoryResponse(
+        workflow_step=conv.workflow_step,
+        consent_status=conv.consent_status,
+        items=items[-MAX_CHAT_HISTORY_ITEMS:],
+        pending_prompt=(conv.collected_fields or {}).get("pending_sms_prompt") or None,
+    )
+
+
 def process_inbound_sms(
     db: Session,
     *,
@@ -236,12 +301,26 @@ def process_inbound_sms(
     tenant_id: Optional[str] = None,
     settings: Optional[Settings] = None,
     llm_client: Optional[LLMClient] = None,
+    verified_twilio_to: Optional[str] = None,
+    meta_recipient: Optional[str] = None,
+    media: Optional[InboundMedia] = None,
+    simulated: bool = False,
 ) -> SimulateResponse:
-    """Unified inbound SMS pipeline shared by POST /webhooks/twilio and POST /dev/simulate."""
+    """Unified inbound pipeline shared by /webhooks/twilio, /webhooks/whatsapp and /dev/simulate.
+
+    `meta_recipient` is the signature-verified WhatsApp Cloud API reply address (phone or BSUID).
+    `media` is a file or photo the user sent; `body` is then its caption (possibly empty).
+    """
     started = time.perf_counter()
     cfg = settings or get_settings()
     resolved_tenant = (tenant_id or cfg.default_tenant_id).strip() or cfg.default_tenant_id
     sid = message_sid.strip()
+    salt = f"simulator:{cfg.phone_hash_salt}" if simulated else cfg.phone_hash_salt
+    p_hash = hash_phone(phone, salt)
+    if simulated:
+        # Caller-supplied simulator IDs must never match a real Twilio message or another chat.
+        identity = f"{resolved_tenant}:{p_hash}:{sid}".encode("utf-8")
+        sid = f"SIM-{hashlib.sha256(identity).hexdigest()}"
 
     # Deterministic MessageSid deduplication BEFORE any state mutation
     existing_msg = db.scalar(select(Message).where(Message.message_sid == sid))
@@ -270,20 +349,32 @@ def process_inbound_sms(
             settings=cfg,
         )
 
-    p_hash = hash_phone(phone, cfg.phone_hash_salt)
     p_masked = mask_phone(phone)
-    p_encrypted = encrypt_phone(phone, cfg)
-    conversation = _get_or_create_conversation(db, resolved_tenant, p_hash, p_masked, p_encrypted)
+    conversation = _get_or_create_conversation(db, resolved_tenant, p_hash, p_masked)
 
     inbound_msg = Message(
         tenant_id=conversation.tenant_id,
         conversation_id=conversation.id,
         message_sid=sid,
         direction="INBOUND",
-        body=body,
+        body=body if media is None else f"[{media.kind}: {media.filename or media.mime_type}] {body}".strip(),
         llm_called=False,
     )
     db.add(inbound_msg)
+    if not simulated:
+        # Commit the signed return route with the inbound SID. Retries cannot overwrite it.
+        sender = (verified_twilio_to or "").strip()
+        meta_route = (meta_recipient or "").strip()
+        if meta_route:
+            conversation.phone_encrypted = encrypt_twilio_address(f"{META_ROUTE_PREFIX}{meta_route}", cfg)
+            conversation.twilio_from_encrypted = None
+        elif sender and sender.startswith("whatsapp:") == phone.startswith("whatsapp:"):
+            conversation.phone_encrypted = encrypt_twilio_address(phone, cfg)
+            conversation.twilio_from_encrypted = encrypt_twilio_address(sender, cfg)
+        else:
+            # Unverifiable inbound: drop any stored route so follow-ups can't be redirected.
+            conversation.phone_encrypted = None
+            conversation.twilio_from_encrypted = None
     try:
         db.commit()
     except IntegrityError:
@@ -419,6 +510,7 @@ def process_inbound_sms(
         db=db,
         conversation=conversation,
         inbound_text=body,
+        media=media,
         settings=cfg,
         llm_client=llm_client,
     )

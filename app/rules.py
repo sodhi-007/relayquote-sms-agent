@@ -31,11 +31,15 @@ _PHONE_LOG_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}(?![A-Za-z0-9-])"
 )
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+BSUID_IDENTITY_PREFIX = "bsuid:"
 
 
 def normalize_phone(phone: str) -> str:
     """Normalize E.164 phone numbers, stripping optional WhatsApp channel prefixes."""
     raw = (phone or "").strip()
+    if raw.lower().startswith(BSUID_IDENTITY_PREFIX):
+        # WhatsApp business-scoped user IDs (users who hide their number) are opaque identifiers.
+        return raw
     if raw.lower().startswith("whatsapp:"):
         raw = raw[len("whatsapp:") :].strip()
     digits = re.sub(r"\D", "", raw)
@@ -52,6 +56,8 @@ def hash_phone(phone: str, salt: str) -> str:
 
 
 def mask_phone(phone: str) -> str:
+    if (phone or "").strip().lower().startswith(BSUID_IDENTITY_PREFIX):
+        return "wa-user"
     digits = re.sub(r"\D", "", phone or "")
     if len(digits) >= 4:
         return f"***-{digits[-4:]}"
@@ -74,10 +80,15 @@ def encrypt_phone(phone: str, settings: Optional[Settings] = None) -> str:
     raw = (phone or "").strip()
     prefix = "whatsapp:" if raw.lower().startswith("whatsapp:") else ""
     value = f"{prefix}{normalize_phone(raw)}"
-    return _get_fernet(settings).encrypt(value.encode("utf-8")).decode("utf-8")
+    return encrypt_twilio_address(value, settings)
 
 
-def decrypt_phone(token: str, settings: Optional[Settings] = None) -> Optional[str]:
+def encrypt_twilio_address(address: str, settings: Optional[Settings] = None) -> str:
+    """Preserve the exact signed Twilio address, including channel and any short code."""
+    return _get_fernet(settings).encrypt(address.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_phone(token: Optional[str], settings: Optional[Settings] = None) -> Optional[str]:
     if not token:
         return None
     try:
@@ -167,6 +178,9 @@ class JSONLogFormatter(logging.Formatter):
             "client_type",
             "handoff_reason",
             "detail",
+            "job_kind",
+            "job_id",
+            "attempt",
         ):
             val = getattr(record, optional_key, None)
             if val is not None:
@@ -196,7 +210,7 @@ _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _MD_HEADING_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+")
 _MD_BULLET_RE = re.compile(r"(?m)^\s*[-*•]\s+")
 _MD_QUOTE_RE = re.compile(r"(?m)^\s*>\s+")
-_MD_BOLD_ITALIC_RE = re.compile(r"(\*\*|__|\*|`|~~)")
+_MD_BOLD_ITALIC_RE = re.compile(r"(\*\*|\*|`|~~)")
 _MD_UNDERLINE_EMPH_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
 
 
@@ -235,6 +249,7 @@ def format_sms(text: str, max_len: int = 160) -> str:
         return f"URLTOKEN{len(urls) - 1}END"
 
     cleaned = _URL_RE.sub(_hold_url, cleaned)
+    cleaned = cleaned.replace("__", "")
     cleaned = _MD_UNDERLINE_EMPH_RE.sub(r"\1", cleaned)
     cleaned = cleaned.replace("_", " ")
     for idx, url in enumerate(urls):
@@ -300,85 +315,3 @@ def detect_handoff_intent(text: str) -> Optional[tuple[str, str]]:
                 "Client expressed frustration; escalated directly to Angad.",
             )
     return None
-
-
-def classify_client_type_deterministic(text: str) -> tuple[Optional[str], Optional[int]]:
-    """Fast-path deterministic classification of individual (<=10 users) vs organization (>10 users)."""
-    cleaned = (text or "").strip()
-    lower = cleaned.lower()
-
-    # Explicit inequality phrasing
-    if re.search(r"(?:<=|=<|under|less\s+than|at\s+most|up\s+to|below)\s*10\b", lower):
-        return "individual", 5
-    if re.search(r"(?:>=|=>|>|over|more\s+than|above|plus|\+)\s*10\b|\b10\+", lower):
-        return "organization", 25
-
-    # Extract explicit headcount / user count numbers
-    num_match = re.search(
-        r"\b(\d{1,5})\s*(?:\+?\s*)?(?:users?|people|employees?|staff|seats?|members?|team|of\s+us)\b",
-        lower,
-    )
-    if not num_match:
-        num_match = re.search(r"\b(?:team\s+of|about|around|roughly|~)\s*(\d{1,5})\b", lower)
-    if not num_match and re.fullmatch(r"\d{1,5}", cleaned):
-        num_match = re.fullmatch(r"(\d{1,5})", cleaned)
-
-    if num_match:
-        count = int(num_match.group(1))
-        if count >= 1:
-            return ("individual" if count <= 10 else "organization"), count
-
-    # Keyword-only cues when no number given
-    if re.search(r"\b(?:just\s+me|solo|freelancer|solopreneur|individual|myself|only\s+me|one\s+person)\b", lower):
-        return "individual", 1
-    if re.search(r"\b(?:enterprise|organization|organisation|company|corporate|mid-market)\b", lower) and not re.search(
-        r"\b(?:small\s+business|individual|solo)\b", lower
-    ):
-        return "organization", None
-
-    return None, None
-
-
-def parse_use_case_selection(text: str, candidate_ids: list[str]) -> Optional[list[str]]:
-    """Parse numbered or keyword use-case selections during USE_CASE_SELECTION."""
-    if not candidate_ids:
-        return None
-    lower = (text or "").strip().lower()
-    if re.search(r"\b(?:all|confirm|confirmed|looks\s+good|yes|approve|approved|keep\s+all|go\s+ahead)\b", lower):
-        return list(candidate_ids)
-
-    nums = [int(m) for m in re.findall(r"\b(\d{1,2})\b", lower)]
-    picked: list[str] = []
-    for n in nums:
-        if 1 <= n <= len(candidate_ids):
-            uc_id = candidate_ids[n - 1]
-            if uc_id not in picked:
-                picked.append(uc_id)
-    if picked:
-        return picked
-    return None
-
-
-def parse_monthly_volume_int(raw: Any, default: int = 2000) -> int:
-    """Convert form or SMS volume strings ('5k', '15,000', 'medium', '2500') into an integer."""
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return max(100, raw)
-    s = str(raw or "").strip().lower().replace(",", "")
-    k_match = re.search(r"(\d+(?:\.\d+)?)\s*k\b", s)
-    if k_match:
-        return max(100, int(float(k_match.group(1)) * 1000))
-    m_match = re.search(r"(\d+(?:\.\d+)?)\s*m\b", s)
-    if m_match:
-        return max(100, int(float(m_match.group(1)) * 1_000_000))
-    num_match = re.search(r"\b(\d{2,7})\b", s)
-    if num_match:
-        return max(100, int(num_match.group(1)))
-    if "enterprise" in s or "very high" in s:
-        return 150000
-    if "high" in s:
-        return 50000
-    if "medium" in s or "moderate" in s:
-        return 10000
-    if "low" in s or "small" in s:
-        return 1000
-    return default

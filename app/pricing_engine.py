@@ -10,7 +10,11 @@ import yaml
 
 from app.schemas import (
     ClientType,
+    IntakeRecord,
     PricingLineItem,
+    ProposalDraft,
+    ProposalLineItem,
+    ProposalPricing,
     QuoteCalculation,
     SizingParameters,
     UseCaseRecord,
@@ -256,4 +260,152 @@ def calculate_quote(
         monthly_tech_est_usd=monthly_tech_est,
         onetime_build_usd=onetime_build,
         monthly_retainer_usd=monthly_retainer,
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# Proposal pricing (Phase 2): every dollar comes from the YAML tables, never from the AI.
+# ---------------------------------------------------------------------------------------------
+
+_FLAG_LABELS = {
+    "canada_residency": "Canadian Data Residency Hardening",
+    "pii_soc2": "PII Redaction & SOC2 Audit Logging",
+    "private_llm": "Private LLM / VPC Deployment Setup",
+}
+
+
+def _proposal_settings() -> dict[str, Any]:
+    return dict(load_pricing_config().get("proposal") or {})
+
+
+def proposal_client_type(team_size: int | None) -> ClientType:
+    limit = int(_proposal_settings().get("individual_max_team_size", 10))
+    return "organization" if (team_size or 1) > limit else "individual"
+
+
+def _integration_phases(draft: ProposalDraft) -> dict[str, int]:
+    """Each distinct client system, mapped to the earliest phase that needs it."""
+    phases: dict[str, int] = {}
+    names: dict[str, str] = {}
+    for uc in draft.use_cases:
+        for system in uc.integrations:
+            key = " ".join(system.lower().split())
+            if not key:
+                continue
+            names.setdefault(key, system.strip())
+            phases[key] = min(phases.get(key, uc.phase), uc.phase)
+    return {names[k]: v for k, v in phases.items()}
+
+
+def calculate_proposal_pricing(draft: ProposalDraft, intake: IntakeRecord) -> ProposalPricing:
+    """Price a checked proposal draft: build fees split by phase, monthly running costs, retainer."""
+    cfg = load_pricing_config()
+    fees = cfg["service_fees"]
+    settings = _proposal_settings()
+    client_type = proposal_client_type(intake.team_size)
+
+    items: list[ProposalLineItem] = [
+        ProposalLineItem(
+            category="Architecture",
+            item=f"Base AI Architecture & Enablement ({client_type.title()})",
+            detail="Discovery, security/PII guardrails, evaluation harness, and production deploy",
+            amount_usd=int(fees["base_architecture_usd"][client_type]),
+            phase=1,
+        )
+    ]
+    for uc in draft.use_cases:
+        items.append(
+            ProposalLineItem(
+                category="Use-Case Build",
+                item=f"{uc.ref}: {uc.name}",
+                detail=f"Complexity tier: {uc.complexity}",
+                amount_usd=int(fees["per_use_case_build_usd"][uc.complexity]),
+                phase=uc.phase,
+            )
+        )
+
+    per_system = int(fees["integration_addon_per_system_usd"])
+    systems = _integration_phases(draft)
+    for phase in (1, 2):
+        names = sorted(name for name, p in systems.items() if p == phase)
+        if names:
+            items.append(
+                ProposalLineItem(
+                    category="Integrations",
+                    item="External System Connectors",
+                    detail=f"{', '.join(names)} ({len(names)} x ${per_system:,})",
+                    amount_usd=len(names) * per_system,
+                    phase=phase,
+                )
+            )
+
+    flags = set(draft.sizing.compliance_flags)
+    if draft.sizing.hosting_mode == "private_llm":
+        flags.add("private_llm")
+    for flag in sorted(flags):
+        amount = int(fees["compliance_addons_usd"].get(flag, 0))
+        if amount > 0:
+            items.append(
+                ProposalLineItem(
+                    category="Compliance & Security",
+                    item=_FLAG_LABELS.get(flag, flag),
+                    detail=f"Compliance add-on ({flag})",
+                    amount_usd=amount,
+                    phase=1,
+                )
+            )
+
+    discovery_fee = int(settings.get("discovery_item_usd", 750))
+    for item in draft.discovery_items:
+        label = f" (for {item.request_id})" if item.request_id else ""
+        items.append(
+            ProposalLineItem(
+                category="Discovery",
+                item=f"Discovery: {item.title}",
+                detail=f"Fixed-fee scoping and prototype{label}",
+                amount_usd=discovery_fee,
+                phase=1,
+            )
+        )
+
+    phase1 = sum(i.amount_usd for i in items if i.phase == 1)
+    later = sum(i.amount_usd for i in items if i.phase == 2)
+    total = phase1 + later
+
+    # Monthly running costs reuse the original tech-stack formulas.
+    sizing = SizingParameters(
+        monthly_volume=min(max(100, int(draft.sizing.monthly_volume or 0)), 5_000_000),
+        integrations_count=min(len(systems), 30),
+        hosting_mode=draft.sizing.hosting_mode,
+        compliance_flags=sorted(draft.sizing.compliance_flags),
+    )
+    records = [
+        UseCaseRecord(id=uc.ref, name=uc.name, summary=uc.how_it_works, complexity=uc.complexity, components=uc.components)
+        for uc in draft.use_cases
+    ]
+    monthly = calculate_quote(
+        client_type=client_type, selected_use_cases=records, additional_use_cases=[], sizing_params=sizing
+    )
+
+    notes: list[str] = []
+    low, high = (settings.get("build_price_bounds_usd") or [0, 10**9])[:2]
+    if not int(low) <= total <= int(high):
+        notes.append("This is an early estimate. The final price is confirmed when the Phase 1 scope is locked.")
+    if draft.discovery_items:
+        notes.append(
+            f"Discovery items are fixed at ${discovery_fee:,} each and turn an open question into a scoped, tested plan."
+        )
+
+    return ProposalPricing(
+        currency=str(cfg.get("currency", "USD")),
+        client_type=client_type,
+        build_items=items,
+        phase1_build_usd=phase1,
+        later_phases_build_usd=later,
+        total_build_usd=total,
+        monthly_items=monthly.tech_stack_breakdown,
+        monthly_low_usd=monthly.monthly_tech_low_usd,
+        monthly_high_usd=monthly.monthly_tech_high_usd,
+        monthly_retainer_usd=int(fees["monthly_retainer_usd"][client_type]),
+        notes=notes,
     )

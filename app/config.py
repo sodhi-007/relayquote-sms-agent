@@ -41,15 +41,49 @@ class Settings(BaseSettings):
 
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
-    twilio_from_number: str = ""
     verify_twilio_signature: bool = Field(
         default=False,
         validation_alias=AliasChoices("VERIFY_TWILIO_SIGNATURE", "TWILIO_VERIFY_SIGNATURE"),
     )
 
+    # Meta WhatsApp Cloud API (free test number; replies allowed in the 24h service window)
+    whatsapp_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_verify_token: str = ""
+    whatsapp_app_secret: str = ""
+    whatsapp_graph_api_version: str = "v27.0"
+    whatsapp_display_number: str = ""  # optional, e.g. +15551234567, powers the wa.me chat link
+
     phone_hash_salt: str = "angad-ai-dev-salt-change-me"
     phone_encryption_key: str = ""
     eval_llm_judge: bool = False
+
+    # Proposal agent
+    portfolio_url: str = ""
+    proposal_deadline_min: int = 25  # fall back to Angad if no proposal is out by then
+    # Model that writes proposals (a stronger model than the chat one is recommended).
+    # Empty = use OPENAI_MODEL / GEMINI_MODEL. PROPOSAL_CRITIC_MODEL defaults to the chat model.
+    proposal_model: str = ""
+    proposal_critic_model: str = ""
+    proposal_llm_timeout_seconds: float = 120.0
+
+    # Endpoint protection. JOBS_API_KEY guards /jobs/*; DEV_API_KEY guards /dev/simulate
+    # whenever DEMO_CHAT_ENABLED=false (the public /chat demo page calls /dev/simulate).
+    jobs_api_key: str = ""
+    dev_api_key: str = ""
+    demo_chat_enabled: bool = True
+
+    # Background job worker (thread started with the app)
+    worker_enabled: bool = True
+    worker_poll_seconds: float = 5.0
+
+    # Email notifications to Angad (handoffs, failovers, acceptances). Disabled until set.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    owner_email: str = ""
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -64,9 +98,25 @@ class Settings(BaseSettings):
     @property
     def proactive_sms_enabled(self) -> bool:
         return bool(
-            self.twilio_account_sid.strip()
+            self.verify_twilio_signature
+            and self.twilio_account_sid.strip()
             and self.twilio_auth_token.strip()
-            and self.twilio_from_number.strip()
+        )
+
+    @property
+    def email_enabled(self) -> bool:
+        return bool(self.smtp_host.strip() and self.owner_email.strip())
+
+    @property
+    def whatsapp_cloud_enabled(self) -> bool:
+        return all(
+            value.strip()
+            for value in (
+                self.whatsapp_access_token,
+                self.whatsapp_phone_number_id,
+                self.whatsapp_verify_token,
+                self.whatsapp_app_secret,
+            )
         )
 
 

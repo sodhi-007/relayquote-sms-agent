@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -39,76 +40,81 @@ class SizingParameters(BaseModel):
     kb_size: str = "small"
 
 
-class IndividualRequirementsInput(BaseModel):
+RequestSource = Literal["form", "document", "message"]
+IntakeSource = Literal["form", "whatsapp_file", "text"]
+
+
+class SpecificRequest(BaseModel):
+    """One specific thing the client asked for. Every request must be answered in the proposal."""
+
     model_config = ConfigDict(extra="ignore")
 
-    name: str = Field(min_length=1, max_length=120)
-    role: str = Field(min_length=1, max_length=120)
-    team_size: int = Field(default=1, ge=1, le=10)
-    bottlenecks: str = Field(min_length=2, max_length=2000)
-    daily_tools: list[str] = Field(default_factory=list)
-    other_tools: str = Field(default="", max_length=500)
-    goal_30_day: str = Field(min_length=2, max_length=1000)
-    monthly_volume: str = Field(default="1000", max_length=120)
-    timeline: str = Field(default="30 days", max_length=120)
-    budget_band: str = Field(default="$2k-$5k", max_length=120)
+    id: str  # R1, R2, ...
+    text: str = Field(min_length=1, max_length=400)
+    source: RequestSource = "form"
 
 
-class OrgRequirementsInput(BaseModel):
+class IntakeRecord(BaseModel):
+    """The client's business details, from the form, a returned template file, or chat text."""
+
     model_config = ConfigDict(extra="ignore")
 
-    company_name: str = Field(min_length=1, max_length=160)
-    industry: str = Field(min_length=1, max_length=120)
-    total_headcount: int = Field(default=25, ge=11, le=1_000_000)
-    expected_ai_users: int = Field(default=15, ge=11, le=1_000_000)
-    target_departments: list[str] = Field(default_factory=list)
-    workflow_notes: str = Field(min_length=2, max_length=2500)
-    existing_tech_stack: str = Field(min_length=2, max_length=1500)
-    compliance_needs: list[str] = Field(default_factory=list)
-    hosting_preference: HostingMode = "cloud"
-    monthly_volume: str = Field(default="15000", max_length=120)
-    kb_size: str = Field(default="medium", max_length=120)
-    kpis_timeline: str = Field(default="60 days", max_length=1000)
+    business_name: str = ""
+    business_description: str = ""
+    workflows: str = ""
+    pain_points: str = ""
+    team_size: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    systems_used: list[str] = Field(default_factory=list)
+    monthly_volume: str = ""
+    compliance: str = ""
+    timeline: str = ""
+    budget: str = ""
+    specific_requests: list[SpecificRequest] = Field(default_factory=list)
 
 
-class ClientClassificationResult(BaseModel):
+class ExtractedIntake(BaseModel):
+    """What the AI extracts from a document or message. Empty strings / nulls mean "not stated"."""
+
     model_config = ConfigDict(extra="ignore")
 
-    client_type: Optional[ClientType] = None
+    business_name: str = ""
+    business_description: str = ""
+    workflows: str = ""
+    pain_points: str = ""
     team_size: Optional[int] = None
-    human_requested: bool = False
-    frustrated: bool = False
+    systems_used: list[str] = Field(default_factory=list)
+    monthly_volume: str = ""
+    compliance: str = ""
+    timeline: str = ""
+    budget: str = ""
+    specific_requests: list[str] = Field(default_factory=list)
 
 
-class RequirementsAnalysisResult(BaseModel):
+class IntakeFormInput(BaseModel):
+    """The /intake/{token} web form. Required fields match REQUIRED_INTAKE_FIELDS."""
+
     model_config = ConfigDict(extra="ignore")
 
-    selected_use_case_ids: list[str] = Field(default_factory=list)
-    additional_use_case_ids: list[str] = Field(default_factory=list)
-    clarifying_questions: list[str] = Field(default_factory=list)
-    sizing: SizingParameters = Field(default_factory=SizingParameters)
-    summary: str = ""
+    business_name: str = Field(default="", max_length=160)
+    business_description: str = Field(min_length=10, max_length=2000)
+    workflows: str = Field(min_length=5, max_length=2000)
+    pain_points: str = Field(min_length=5, max_length=2000)
+    team_size: int = Field(ge=1, le=1_000_000)
+    systems_used: str = Field(min_length=2, max_length=600)
+    monthly_volume: str = Field(default="", max_length=200)
+    compliance: str = Field(default="", max_length=400)
+    timeline: str = Field(default="", max_length=200)
+    budget: str = Field(default="", max_length=200)
+    specific_requests: str = Field(default="", max_length=3000)
 
 
-class ClarifyingPlanResult(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+class InboundMedia(BaseModel):
+    """A file or photo sent in chat (WhatsApp). Downloaded later by a background job."""
 
-    clarifying_questions: list[str] = Field(default_factory=list)
-    focus_notes: str = ""
-
-
-class ClarificationTurnResult(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    monthly_volume: Optional[int] = None
-    integrations_count: Optional[int] = None
-    hosting_mode: Optional[HostingMode] = None
-    compliance_flags: list[str] = Field(default_factory=list)
-    timeline: Optional[str] = None
-    ready_to_quote: bool = False
-    next_question: Optional[str] = None
-    human_requested: bool = False
-    frustrated: bool = False
+    kind: Literal["document", "image"]
+    media_id: str = Field(min_length=1, max_length=200)
+    mime_type: str = Field(default="", max_length=200)
+    filename: str = Field(default="", max_length=240)
 
 
 class PricingLineItem(BaseModel):
@@ -116,6 +122,99 @@ class PricingLineItem(BaseModel):
     item: str
     detail: str
     amount_usd: int
+
+
+# ---------------------------------------------------------------------------------------------
+# Proposal agent (Phase 2). The AI writes a ProposalDraft; code checks it and prices it.
+# Field limits are enforced by app/proposal_checks.py (with a repair round), not by the schema,
+# so a slightly long answer can be fixed instead of discarding the whole draft.
+# ---------------------------------------------------------------------------------------------
+
+CoverageStatus = Literal["covered", "covered_with_constraint", "not_feasible_now"]
+ComplianceFlag = Literal["canada_residency", "pii_soc2"]
+
+
+class DevisedUseCase(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    ref: str  # UC1, UC2, ...
+    catalog_id: Optional[str] = None  # null for a use case not in the catalog
+    name: str
+    problem_solved: str  # must point at a pain point from the intake
+    how_it_works: str
+    complexity: ComplexityTier
+    components: list[str] = Field(default_factory=list)  # only the known components
+    integrations: list[str] = Field(default_factory=list)  # client systems involved
+    phase: Literal[1, 2] = 1
+    addresses_requests: list[str] = Field(default_factory=list)  # R ids
+
+
+class RequestCoverage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    request_id: str
+    status: CoverageStatus
+    use_case_ref: Optional[str] = None
+    explanation: str
+    alternative: str = ""  # required when status is not_feasible_now
+
+
+class DiscoveryItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: str
+    reason: str
+    request_id: Optional[str] = None
+
+
+class ProposalSizing(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    monthly_volume: int = Field(default=2000, ge=0)
+    hosting_mode: HostingMode = "cloud"
+    compliance_flags: list[ComplianceFlag] = Field(default_factory=list)
+
+
+class ProposalDraft(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    executive_summary: str
+    use_cases: list[DevisedUseCase]
+    request_coverage: list[RequestCoverage] = Field(default_factory=list)
+    discovery_items: list[DiscoveryItem] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    phase1_deliverables: list[str] = Field(default_factory=list)
+    sizing: ProposalSizing = Field(default_factory=ProposalSizing)
+
+
+class WeakAnswer(BaseModel):
+    request_id: str
+    problem: str
+
+
+class CriticVerdict(BaseModel):
+    """Second opinion on whether each request's answer really addresses it."""
+
+    weak_answers: list[WeakAnswer] = Field(default_factory=list)
+
+
+class ProposalLineItem(PricingLineItem):
+    phase: Literal[1, 2] = 1
+
+
+class ProposalPricing(BaseModel):
+    currency: str = "USD"
+    client_type: ClientType
+    build_items: list[ProposalLineItem]
+    phase1_build_usd: int
+    later_phases_build_usd: int
+    total_build_usd: int
+    monthly_items: list[PricingLineItem]
+    monthly_low_usd: int
+    monthly_high_usd: int
+    monthly_retainer_usd: int
+    notes: list[str] = Field(default_factory=list)
 
 
 class QuoteCalculation(BaseModel):
@@ -157,6 +256,26 @@ class SimulateRequest(BaseModel):
     body: str
     message_sid: Optional[str] = Field(default=None, max_length=128)
     tenant_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class ChatHistoryRequest(BaseModel):
+    phone: str = Field(min_length=3, max_length=40)
+    tenant_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class ChatHistoryItem(BaseModel):
+    role: Literal["user", "agent", "proposal"]
+    text: str
+    at: datetime
+
+
+class ChatHistoryResponse(BaseModel):
+    workflow_step: str
+    consent_status: str
+    items: list[ChatHistoryItem] = Field(default_factory=list)
+    # The latest automatic message (e.g. the confirmation after the web form). The web chat has
+    # no phone route, so it is not stored as a message; the page shows it when it changes.
+    pending_prompt: Optional[str] = None
 
 
 class SimulateResponse(BaseModel):
