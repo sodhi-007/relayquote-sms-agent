@@ -241,7 +241,7 @@ def test_chat_history_never_reads_a_real_conversation(test_client: TestClient) -
     with get_session_factory()() as db:
         process_inbound_sms(db=db, phone=real_phone, body="Hello", message_sid="SMreal-history-1")
     empty = test_client.post("/dev/chat-history", json={"phone": real_phone}).json()
-    assert empty == {"workflow_step": "INITIAL_CONTACT", "consent_status": "OPTED_IN", "items": []}
+    assert empty["workflow_step"] == "INITIAL_CONTACT" and empty["items"] == [] and empty["pending_prompt"] is None
 
 
 def test_worker_thread_starts_and_stops_with_app(

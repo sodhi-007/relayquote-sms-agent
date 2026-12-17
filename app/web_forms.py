@@ -160,6 +160,10 @@ _CHAT_HTML = r"""<!doctype html>
     let currentStep = "INITIAL_CONTACT";
     let pollTimer = null;
     let polling = null;   // the background check in flight, if any
+    let lastPending = null; // latest automatic message already accounted for
+    // Steps where something can happen without the client typing: the web form is submitted in
+    // another tab, or the proposal agent finishes.
+    const WATCH_STEPS = ["AWAITING_INTAKE", "DRAFTING"];
     const POLL_MS = 5000;
 
     function escapeHtml(s) {
@@ -200,12 +204,12 @@ _CHAT_HTML = r"""<!doctype html>
       ].join("\n");
       const presets = {
         INITIAL_CONTACT: ["Hello"],
-        AWAITING_INTAKE: [sampleIntake, "DONE", "Speak with Angad"],
-        DRAFTING: ["DONE", "Speak with Angad"],
-        PROPOSAL_SENT: ["DONE", "Accept", "Request changes", "Not interested"],
+        AWAITING_INTAKE: [sampleIntake, "Speak with Angad"],
+        DRAFTING: ["Speak with Angad"],
+        PROPOSAL_SENT: ["Accept", "Request changes", "Not interested"],
         HANDED_OFF: ["STOP", "START"],
       };
-      const list = presets[step] || ["Hello", "DONE", "STOP"];
+      const list = presets[step] || ["Hello", "STOP"];
       chipsEl.innerHTML = "";
       list.forEach((label) => {
         const btn = document.createElement("button");
@@ -276,7 +280,7 @@ _CHAT_HTML = r"""<!doctype html>
     }
 
     // Fetch the server's history and draw anything not on screen yet (e.g. the proposal).
-    async function refreshHistory() {
+    async function refreshHistory(fromPoll) {
       const resp = await fetch("/dev/chat-history", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -284,8 +288,14 @@ _CHAT_HTML = r"""<!doctype html>
       });
       if (!resp.ok) return null;
       const data = await resp.json();
-      data.items.slice(shown).forEach(renderItem);
+      const fresh = data.items.slice(shown);
+      fresh.forEach(renderItem);
       shown = Math.max(shown, data.items.length);
+      // An automatic message with nothing new in the chat: e.g. the form was just submitted.
+      if (fromPoll && fresh.length === 0 && data.pending_prompt && data.pending_prompt !== lastPending) {
+        appendBubble("agent", data.pending_prompt, "Sent automatically");
+      }
+      lastPending = data.pending_prompt;
       if (data.workflow_step !== currentStep) setStep(data.workflow_step);
       return data;
     }
@@ -293,10 +303,10 @@ _CHAT_HTML = r"""<!doctype html>
     // While the proposal is being prepared, check every few seconds so it shows up by itself.
     function schedulePoll() {
       clearTimeout(pollTimer);
-      if (currentStep !== "DRAFTING") return;
+      if (!WATCH_STEPS.includes(currentStep)) return;
       pollTimer = setTimeout(async () => {
-        if (!sendBtn.disabled) {
-          polling = refreshHistory();
+        if (!sendBtn.disabled && !document.hidden) {
+          polling = refreshHistory(true);
           try { await polling; } catch (err) { /* try again on the next tick */ }
           polling = null;
         }
@@ -528,7 +538,7 @@ async def submit_intake_form(token: str, request: Request, db: Session = Depends
     note = (
         "We've sent a confirmation to your chat."
         if proactive_sent
-        else "Go back to the chat where you started; reply DONE there if you don't see a confirmation."
+        else "Go back to the chat where you started; the confirmation appears there in a few seconds."
     )
     body = f"""
     <span class='pill'>Details received</span>

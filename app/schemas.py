@@ -273,6 +273,9 @@ class ChatHistoryResponse(BaseModel):
     workflow_step: str
     consent_status: str
     items: list[ChatHistoryItem] = Field(default_factory=list)
+    # The latest automatic message (e.g. the confirmation after the web form). The web chat has
+    # no phone route, so it is not stored as a message; the page shows it when it changes.
+    pending_prompt: Optional[str] = None
 
 
 class SimulateResponse(BaseModel):

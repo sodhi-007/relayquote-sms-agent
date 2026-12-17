@@ -245,7 +245,8 @@ def simulated_chat_history(
     Only simulated (web chat) conversations can be read: the phone is hashed with the simulator
     salt, so a real WhatsApp or SMS number never matches.
     """
-    from app.db import Proposal
+    from app.db import IntakeDocument, Proposal
+    from app.engine import ACK_MESSAGE, missing_fields_message
     from app.proposal_service import proposal_summary
 
     cfg = settings or get_settings()
@@ -269,11 +270,25 @@ def simulated_chat_history(
     items += [
         ChatHistoryItem(role="proposal", text=proposal_summary(p, cfg), at=ensure_utc(p.sent_at)) for p in sent
     ]
+    # A web form submitted in another tab is answered on the client's channel, and a web chat has
+    # none, so rebuild that reply here: the list of missing fields, or the confirmation.
+    forms = db.scalars(
+        select(IntakeDocument).where(IntakeDocument.conversation_id == conv.id, IntakeDocument.source == "form")
+    )
+    items += [
+        ChatHistoryItem(
+            role="agent",
+            text=missing_fields_message(conv, doc.missing_fields, cfg) if doc.missing_fields else ACK_MESSAGE,
+            at=ensure_utc(doc.received_at),
+        )
+        for doc in forms
+    ]
     items.sort(key=lambda item: item.at)
     return ChatHistoryResponse(
         workflow_step=conv.workflow_step,
         consent_status=conv.consent_status,
         items=items[-MAX_CHAT_HISTORY_ITEMS:],
+        pending_prompt=(conv.collected_fields or {}).get("pending_sms_prompt") or None,
     )
 
 

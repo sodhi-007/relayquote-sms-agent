@@ -272,6 +272,10 @@ def test_form_intake_produces_a_proposal(test_client: TestClient) -> None:
         assert job.kind == "draft_proposal" and job.status == "queued"
         assert 24 <= (job.deadline_at.replace(tzinfo=None) - job.created_at.replace(tzinfo=None)).total_seconds() / 60 <= 26
 
+    # The web chat picks up the confirmation by itself after the form is submitted in another tab
+    waiting = test_client.post("/dev/chat-history", json={"phone": phone}).json()
+    assert waiting["workflow_step"] == "DRAFTING" and "within 30 minutes" in waiting["items"][-1]["text"]
+
     # DONE replays the confirmation; other messages are kept for the proposal agent
     replay = test_client.post("/dev/simulate", json={"phone": phone, "body": "DONE"}).json()
     assert "within 30 minutes" in replay["reply"]
