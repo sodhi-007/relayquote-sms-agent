@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -282,6 +283,27 @@ def send_whatsapp_buttons(
         },
     }
     return _post_message(recipient, payload, cfg)
+
+
+def send_whatsapp_template(
+    recipient: str,
+    name: str,
+    params: list[str],
+    language: str = "en",
+    settings: Optional[Settings] = None,
+) -> Optional[str]:
+    """Send an approved message template (needed outside the 24 h window). Returns the wamid."""
+    cfg = settings or get_settings()
+    if not name:
+        return None
+    # Template variables may not contain newlines or tabs, or more than 4 spaces in a row.
+    clean = [re.sub(r"\s+", " ", p).strip()[:MAX_TEXT_CHARS] for p in params]
+    template: dict[str, Any] = {"name": name, "language": {"code": language or "en"}}
+    if clean:
+        template["components"] = [
+            {"type": "body", "parameters": [{"type": "text", "text": p} for p in clean]}
+        ]
+    return _post_message(recipient, {"type": "template", "template": template}, cfg)
 
 
 def _graph_headers(cfg: Settings) -> dict[str, str]:

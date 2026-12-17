@@ -15,6 +15,7 @@ from twilio.rest import Client as TwilioRestClient
 
 from app.config import Settings, get_settings
 from app.db import Conversation, Handoff, Message, ensure_utc, utcnow
+from app.followups import note_client_turn, unarchive
 from app.engine import (
     build_intake_url,
     build_opt_in_resume_reply,
@@ -364,6 +365,11 @@ def process_inbound_sms(
         llm_called=False,
     )
     db.add(inbound_msg)
+    # The client just wrote: restart the follow-up clock, and reopen an archived conversation.
+    note_client_turn(conversation)
+    unarchive(conversation)
+    if simulated and (conversation.collected_fields or {}).get("channel") != "web":
+        conversation.collected_fields = {**(conversation.collected_fields or {}), "channel": "web"}
     if not simulated:
         # Commit the signed return route with the inbound SID. Retries cannot overwrite it.
         sender = (verified_twilio_to or "").strip()

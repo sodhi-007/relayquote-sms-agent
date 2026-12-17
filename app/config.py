@@ -77,6 +77,19 @@ class Settings(BaseSettings):
     worker_enabled: bool = True
     worker_poll_seconds: float = 5.0
 
+    # Follow-ups for clients who go quiet (counted from when it became their turn to reply)
+    followup_first_hours: float = 48.0
+    followup_second_hours: float = 120.0
+    archive_after_hours: float = 336.0  # 14 days: archived with no message
+    followup_sweep_minutes: float = 60.0  # how often the worker checks; 0 = only POST /jobs/followups
+    # WhatsApp only allows free text within 24 h of the client's last message. Later reminders need
+    # an approved utility template with one body variable ({{1}} = the reminder text).
+    whatsapp_reminder_template: str = ""
+    whatsapp_template_language: str = "en"
+
+    # Read-only /admin/proposals (HTTP Basic auth, any user name, this as the password). Off when empty.
+    admin_api_key: str = ""
+
     # Email notifications to Angad (handoffs, failovers, acceptances). Disabled until set.
     smtp_host: str = ""
     smtp_port: int = 587

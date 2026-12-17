@@ -168,8 +168,9 @@ _CHAT_HTML = r"""<!doctype html>
     let polling = null;   // the background check in flight, if any
     let lastPending = null; // latest automatic message already accounted for
     // Steps where something can happen without the client typing: the web form is submitted in
-    // another tab, or the proposal agent finishes a first draft or a revision.
-    const WATCH_STEPS = ["AWAITING_INTAKE", "DRAFTING", "REVISING"];
+    // another tab, the proposal agent finishes a draft or a revision, or a follow-up reminder
+    // goes out (or the conversation is archived) while we wait on the client.
+    const WATCH_STEPS = ["AWAITING_INTAKE", "DRAFTING", "REVISING", "PROPOSAL_SENT", "AWAITING_SCOPE_CONFIRM"];
     const POLL_MS = 5000;
 
     function escapeHtml(s) {

@@ -7,17 +7,16 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import timedelta
 from typing import Optional
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from twilio.twiml.messaging_response import MessagingResponse
 
 from app.config import get_settings
-from app.db import Conversation, ensure_utc, get_db, init_db, utcnow
-from app.engine import ACTIVE_FOLLOWUP_STEPS, build_followup_nudge
+from app.db import get_db, init_db
+from app.followups import run_followup_sweep, scheduled_sweep
 from app.ingest import process_inbound_sms, simulated_chat_history, verify_twilio_signature
 from app.llm_client import close_http_client
 from app.rules import get_logger
@@ -30,8 +29,9 @@ from app.schemas import (
     SimulateRequest,
     SimulateResponse,
 )
+from app.admin import router as admin_router
 from app.web_forms import router as web_forms_router
-from app.worker import start_worker, stop_worker
+from app.worker import register_periodic, start_worker, stop_worker
 from app.whatsapp_cloud import (
     parse_inbound_messages,
     send_whatsapp_buttons,
@@ -48,6 +48,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
     settings = get_settings()
     if settings.worker_enabled:
+        register_periodic("followups", settings.followup_sweep_minutes * 60, scheduled_sweep)
         start_worker(settings.worker_poll_seconds)
     try:
         yield
@@ -73,6 +74,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(web_forms_router)
+app.include_router(admin_router)
 
 
 @app.get("/health")
@@ -268,50 +270,40 @@ def dev_chat_history(
 def run_followups(
     request: Request,
     payload: Optional[FollowupRequest] = Body(default=None),
-    idle_hours: Optional[float] = None,
     tenant_id: Optional[str] = None,
+    dry_run: Optional[bool] = None,
     db: Session = Depends(get_db),
 ) -> FollowupResponse:
-    """Query idle OPTED_IN active conversations and return polite follow-up nudges."""
+    """Send due reminders to quiet clients and archive long-silent ones (see app/followups.py).
+
+    The worker already runs this every FOLLOWUP_SWEEP_MINUTES; call it from a cron job instead
+    if the worker is off. ``dry_run`` reports what is due without sending anything.
+    """
     settings = get_settings()
     if settings.jobs_api_key:
         _require_api_key(request, settings.jobs_api_key)
     req = payload or FollowupRequest()
-    effective_hours = idle_hours if idle_hours is not None else req.idle_hours
-    effective_tenant = tenant_id if tenant_id is not None else req.tenant_id
-
-    cutoff = utcnow() - timedelta(hours=effective_hours)
-    stmt = select(Conversation).where(
-        Conversation.workflow_step.in_(ACTIVE_FOLLOWUP_STEPS),
-        Conversation.consent_status == "OPTED_IN",
+    preview = dry_run if dry_run is not None else req.dry_run
+    actions = run_followup_sweep(
+        db,
+        tenant_id=tenant_id if tenant_id is not None else req.tenant_id,
+        dry_run=preview,
+        settings=settings,
     )
-    if effective_tenant:
-        stmt = stmt.where(Conversation.tenant_id == effective_tenant)
-
-    candidates = db.scalars(stmt.order_by(Conversation.updated_at.asc())).all()
-    nudges: list[FollowupItem] = []
-
-    for conv in candidates:
-        if ensure_utc(conv.updated_at) > cutoff:
-            continue
-        nudge = build_followup_nudge(conv, settings)
-        nudges.append(
-            FollowupItem(
-                conversation_id=str(conv.id),
-                tenant_id=conv.tenant_id,
-                phone_masked=conv.phone_masked,
-                workflow_step=conv.workflow_step,
-                nudge_text=nudge,
-            )
+    items = [
+        FollowupItem(
+            conversation_id=str(a.conversation.id),
+            tenant_id=a.conversation.tenant_id,
+            phone_masked=a.conversation.phone_masked,
+            workflow_step=a.step,
+            action=a.action,
+            nudge_text=a.text,
+            delivered=a.delivered,
+            channel=a.channel,
         )
-
-    logger.info(
-        "Executed scheduled follow-up sweep",
-        extra={
-            "tenant_id": effective_tenant or "all",
-            "workflow_step": "FOLLOWUP_SWEEP",
-            "llm_called": False,
-            "event": "jobs_followups",
-        },
+        for a in actions
+    ]
+    archived = sum(1 for i in items if i.action == "archived")
+    return FollowupResponse(
+        count=len(items), reminders=len(items) - archived, archived=archived, dry_run=preview, nudges=items
     )
-    return FollowupResponse(count=len(nudges), nudges=nudges)

@@ -331,18 +331,26 @@ class SimulateResponse(BaseModel):
 
 
 class FollowupRequest(BaseModel):
-    idle_hours: float = Field(default=24.0, ge=0.0)
+    """Run the follow-up sweep now (it also runs from the worker every FOLLOWUP_SWEEP_MINUTES)."""
+
     tenant_id: Optional[str] = Field(default=None, max_length=128)
+    dry_run: bool = False  # report what is due without sending or archiving
 
 
 class FollowupItem(BaseModel):
     conversation_id: str
     tenant_id: str
     phone_masked: str
-    workflow_step: str
-    nudge_text: str
+    workflow_step: str  # the step before this action
+    action: Literal["reminder_1", "reminder_2", "archived"]
+    nudge_text: str = ""
+    delivered: bool = False
+    channel: str = ""  # whatsapp_text | whatsapp_template | sms | web, or why it was not sent
 
 
 class FollowupResponse(BaseModel):
     count: int
+    reminders: int
+    archived: int
+    dry_run: bool = False
     nudges: list[FollowupItem]

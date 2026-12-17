@@ -680,18 +680,20 @@ def test_followups_and_multi_tenant_isolation(test_client: TestClient) -> None:
     r_opt = test_client.post("/dev/simulate", json={"phone": "+14165550402", "body": "STOP", "tenant_id": "tenant-a"})
     r_ho = test_client.post("/dev/simulate", json={"phone": "+14165550403", "body": "Talk to Angad", "tenant_id": "tenant-a"})
 
-    stale = utcnow() - timedelta(hours=36)
+    quiet = utcnow() - timedelta(hours=50)  # past the first reminder (48 h)
     with get_session_factory()() as db:
         for cid in (r_a.json()["conversation_id"], r_opt.json()["conversation_id"], r_ho.json()["conversation_id"]):
             conv = db.get(Conversation, uuid.UUID(cid))
             assert conv is not None
-            conv.updated_at = stale
+            conv.waiting_since = quiet
         db.commit()
 
-    f_resp = test_client.post("/jobs/followups", json={"idle_hours": 24, "tenant_id": "tenant-a"})
+    f_resp = test_client.post("/jobs/followups", json={"tenant_id": "tenant-a"})
     assert f_resp.status_code == 200
     fdata = f_resp.json()
-    assert fdata["count"] == 1
-    assert fdata["nudges"][0]["conversation_id"] == r_a.json()["conversation_id"]
-    assert len(fdata["nudges"][0]["nudge_text"]) <= 320
-    assert "/intake/" in fdata["nudges"][0]["nudge_text"]
+    assert fdata["count"] == 1 and fdata["reminders"] == 1 and fdata["archived"] == 0
+    item = fdata["nudges"][0]
+    assert item["conversation_id"] == r_a.json()["conversation_id"]
+    assert item["action"] == "reminder_1" and item["delivered"] and item["channel"] == "web"
+    assert len(item["nudge_text"]) <= 320
+    assert "/intake/" in item["nudge_text"]

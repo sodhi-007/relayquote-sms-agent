@@ -32,6 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import Conversation, Job, Proposal, ensure_utc, utcnow
+from app.followups import note_client_turn
 from app.proposal_checks import KNOWN_COMPONENTS, validate_draft
 from app.rules import can_send, get_logger
 from app.schemas import IntakeRecord, ProposalDraft, SpecificRequest
@@ -41,6 +42,7 @@ logger = get_logger("angad_ai.proposal_agent")
 
 DRAFT_PROPOSAL_JOB = "draft_proposal"
 REVISE_PROPOSAL_JOB = "revise_proposal"
+PROPOSAL_TARGET_MIN = 30  # the promise to the client; PROPOSAL_DEADLINE_MIN triggers the fallback
 FAILOVER_MESSAGE = (
     "Sorry, your proposal is taking longer than expected. Angad will send it to you personally today."
 )
@@ -220,23 +222,27 @@ def send_proposal(db: Session, conversation: Conversation, proposal: Proposal, j
         conversation,
         {"pending_sms_prompt": summary, "proposal_token": proposal.token, "awaiting_change_details": False},
     )
+    note_client_turn(conversation)  # the client's turn to reply; follow-ups count from here
+    minutes = None
+    if job is not None and job.created_at is not None:
+        # From the client's complete intake (or change request) to the proposal going out.
+        minutes = round((proposal.sent_at - ensure_utc(job.created_at)).total_seconds() / 60.0, 1)
+        proposal.audit = {**(proposal.audit or {}), "minutes_to_send": minutes}
     db.commit()
 
     delivered = deliver_proposal(db, conversation, proposal)
-    minutes = None
-    if job is not None and job.created_at is not None:
-        minutes = round((utcnow() - ensure_utc(job.created_at)).total_seconds() / 60.0, 1)
-    logger.info(
-        "Proposal sent",
-        extra={
-            "conversation_id": str(conversation.id),
-            "tenant_id": conversation.tenant_id,
-            "workflow_step": conversation.workflow_step,
-            "llm_called": True,
-            "event": "proposal_sent" if delivered else "proposal_ready_not_pushed",
-            "detail": f"ref={proposal.ref} v{proposal.version} minutes_since_intake={minutes}",
-        },
-    )
+    late = minutes is not None and minutes > PROPOSAL_TARGET_MIN
+    extra = {
+        "conversation_id": str(conversation.id),
+        "tenant_id": conversation.tenant_id,
+        "workflow_step": conversation.workflow_step,
+        "llm_called": True,
+        "event": "proposal_sent" if delivered else "proposal_ready_not_pushed",
+        "detail": f"ref={proposal.ref} v{proposal.version} minutes_to_send={minutes} target={PROPOSAL_TARGET_MIN}",
+    }
+    if late:
+        logger.warning("Proposal sent later than the 30-minute promise", extra={**extra, "event": "proposal_late"})
+    logger.info("Proposal sent", extra=extra)
 
 
 # ---------------------------------------------------------------------------------------------

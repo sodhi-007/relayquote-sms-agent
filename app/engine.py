@@ -41,11 +41,10 @@ from app.worker import enqueue_job
 
 logger = get_logger("angad_ai.engine")
 
-ACTIVE_FOLLOWUP_STEPS: tuple[str, ...] = ("AWAITING_INTAKE",)
 KNOWN_STEPS = frozenset(
     {
         "INITIAL_CONTACT", "AWAITING_INTAKE", "DRAFTING", "HANDED_OFF",
-        "PROPOSAL_SENT", "REVISING", "AWAITING_SCOPE_CONFIRM", "ACCEPTED", "REJECTED",
+        "PROPOSAL_SENT", "REVISING", "AWAITING_SCOPE_CONFIRM", "ACCEPTED", "REJECTED", "ARCHIVED",
     }
 )
 REPLAY_COMMANDS = frozenset({"DONE", "SUBMITTED", "READY", "NEXT", "STATUS"})
@@ -286,7 +285,10 @@ def apply_intake(
 ) -> str:
     """Merge new details into the intake record, save it, then ask for what's missing or start
     drafting. Returns the reply for the client. Commits."""
+    from app.followups import note_client_turn
+
     cfg = settings or get_settings()
+    note_client_turn(conversation)  # a form or file counts as the client's reply
     merged = merge_intake(current_intake_record(db, conversation), extracted, request_source)
     missing = missing_fields(merged)
     db.add(
