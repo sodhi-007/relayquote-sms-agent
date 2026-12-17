@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from app.config import clear_settings_cache
 from app.db import Conversation, Handoff, IntakeDocument, Job, Message, Proposal, get_session_factory
+from app.ingest import send_proactive_sms
 from app.rules import decrypt_phone
 from app.whatsapp_cloud import META_ROUTE_PREFIX
 from app.worker import run_pending_jobs
@@ -301,7 +302,7 @@ def test_filled_template_file_completes_intake(
     with get_session_factory()() as db:
         job = db.scalars(select(Job)).one()
         assert job.kind == "read_intake_file" and job.payload["media_id"] == "media-doc-1"
-        inbound = db.scalars(select(Message).where(Message.direction == "INBOUND")).all()[-1]
+        inbound = db.scalars(select(Message).where(Message.direction == "INBOUND").order_by(Message.created_at)).all()[-1]
         assert inbound.body.startswith("[document: intake.xlsx]")
 
     assert run_pending_jobs(limit=1) == 1  # reads the file and queues the proposal job
@@ -335,11 +336,22 @@ def test_filled_template_file_completes_intake(
         proposal = db.scalars(select(Proposal)).one()
         assert proposal.status == "SENT" and proposal.whatsapp_message_id
 
-    # Tapping a button arrives as its title text
-    _deliver(test_client, _payload("Not interested"))
-    assert "thank you for considering" in _sent(graph)[-1]["text"]["body"]
+    # Tapping a button arrives as its title text. Not interested asks once, with buttons...
+    _deliver(test_client, _payload("Not interested", kind="interactive"))
+    ask = _sent(graph)[-1]
+    assert ask["type"] == "interactive" and "Close your request?" in ask["interactive"]["body"]["text"]
+    assert [b["reply"]["title"] for b in ask["interactive"]["action"]["buttons"]] == ["Yes, close it", "No, keep it open"]
+    # ...then closes it for good: no automated message can reach the client any more
+    _deliver(test_client, _payload("Yes, close it", kind="interactive"))
+    assert "closed your request" in _sent(graph)[-1]["text"]["body"]
+    sent_before = len(_sent(graph))
     with get_session_factory()() as db:
-        assert db.scalars(select(Handoff)).one().reason == "PROPOSAL_DECLINED"
+        conversation = db.scalar(select(Conversation))
+        assert conversation.workflow_step == "REJECTED"
+        assert db.scalars(select(Proposal)).one().status == "REJECTED"
+        assert db.scalars(select(Handoff)).all() == []
+        assert send_proactive_sms(db, conversation, "Checking in!") is False
+    assert len(_sent(graph)) == sent_before
 
 
 def test_incomplete_template_asks_for_the_rest(

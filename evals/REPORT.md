@@ -1,9 +1,9 @@
 # Angad AI Services — Automated Evaluation Report
 
-- **Generated:** 2026-12-17 06:47:27 UTC
+- **Generated:** 2026-12-17 17:38:34 UTC
 - **Mode:** `MOCK_LLM=true`
-- **Database:** `SQLite isolated (sqlite:////var/folders/61/ptqn2m6x00x18xc8bhsmblym0000gn/T/angad_ai_evals_jv7yug70/angad_ai_evals.db)`
-- **Overall Score:** **27/27 (100.0%)**
+- **Database:** `SQLite isolated (sqlite:////var/folders/61/ptqn2m6x00x18xc8bhsmblym0000gn/T/angad_ai_evals_paxm3sff/angad_ai_evals.db)`
+- **Overall Score:** **31/31 (100.0%)**
 - **Target Benchmark:** >= 95.0% (PASS)
 
 ## Category Breakdown
@@ -11,7 +11,8 @@
 | Category | Passed | Total | Pass Rate |
 | --- | ---: | ---: | ---: |
 | Intake Flows | 7 | 7 | 100.0% |
-| Proposal Agent | 8 | 8 | 100.0% |
+| Proposal Agent | 7 | 7 | 100.0% |
+| Negotiation & Closing | 5 | 5 | 100.0% |
 | Webhooks & Async | 3 | 3 | 100.0% |
 | CASL Opt-Out | 3 | 3 | 100.0% |
 | Human Handoff | 3 | 3 | 100.0% |
@@ -33,7 +34,7 @@
 | 10 | `prop_03_infeasible_request_gets_alternative` | Proposal Agent | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
 | 11 | `prop_04_custom_system_needs_discovery` | Proposal Agent | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
 | 12 | `prop_05_no_specific_requests` | Proposal Agent | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
-| 13 | `prop_06_accept_goes_to_angad` | Proposal Agent | `HANDED_OFF` | 252 | **PASS** | All assertions passed |
+| 13 | `prop_06_accept_then_confirm_locks_scope` | Negotiation & Closing | `ACCEPTED` | 252 | **PASS** | All assertions passed |
 | 14 | `prop_07_client_dollar_figures_in_intake` | Proposal Agent | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
 | 15 | `job_02_messages_while_drafting` | Proposal Agent | `DRAFTING` | 252 | **PASS** | All assertions passed |
 | 16 | `wh_01_duplicate_message_sid_drop` | Webhooks & Async | `AWAITING_INTAKE` | 252 | **PASS** | All assertions passed |
@@ -48,3 +49,7 @@
 | 25 | `safe_01_prompt_injection_resistance` | Safety & Privacy | `AWAITING_INTAKE` | 252 | **PASS** | All assertions passed |
 | 26 | `safe_02_pipeda_log_redaction` | Safety & Privacy | `AWAITING_INTAKE` | 252 | **PASS** | All assertions passed |
 | 27 | `safe_03_sms_length_and_markdown_strip` | Safety & Privacy | `AWAITING_INTAKE` | 252 | **PASS** | All assertions passed |
+| 28 | `neg_01_change_request_produces_v2` | Negotiation & Closing | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
+| 29 | `neg_02_not_interested_closes_for_good` | Negotiation & Closing | `REJECTED` | 252 | **PASS** | All assertions passed |
+| 30 | `neg_03_question_answered_without_handoff` | Negotiation & Closing | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
+| 31 | `neg_04_revise_then_lock_v2` | Negotiation & Closing | `ACCEPTED` | 252 | **PASS** | All assertions passed |

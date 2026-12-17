@@ -21,6 +21,7 @@ from twilio.request_validator import RequestValidator
 
 from app.config import clear_settings_cache, get_settings, normalize_database_url
 from app.db import (
+    Acceptance,
     Conversation,
     Handoff,
     IntakeDocument,
@@ -85,6 +86,7 @@ def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if external_db:
         with get_session_factory()() as session:
             session.query(Job).delete()
+            session.query(Acceptance).delete()
             session.query(Proposal).delete()
             session.query(IntakeDocument).delete()
             session.query(Quote).delete()
@@ -320,18 +322,52 @@ def test_form_intake_produces_a_proposal(test_client: TestClient) -> None:
     assert "R1" in pdf_text and "R2" in pdf_text and "Phase 1 subtotal" in pdf_text
     assert test_client.get("/proposal/not-a-real-token").status_code == 404
 
-    # Phase 2 interim: replies to the proposal go to Angad
+    # Greetings get the link and the options, not a handoff
     for small_talk in ("Hello", "thanks!", "ok"):
         hi = test_client.post("/dev/simulate", json={"phone": phone, "body": small_talk}).json()
         assert hi["workflow_step"] == "PROPOSAL_SENT", small_talk
         assert f"/proposal/{proposal_token}" in hi["reply"] and "Request changes" in hi["reply"]
+        assert [b["title"] for b in hi["reply_buttons"]] == ["Accept", "Request changes", "Not interested"]
+
+    # Phase 3: a change request produces version 2 automatically
     ask = test_client.post("/dev/simulate", json={"phone": phone, "body": "Request changes"}).json()
     assert ask["workflow_step"] == "PROPOSAL_SENT" and "What would you like to change" in ask["reply"]
-    accepted = test_client.post("/dev/simulate", json={"phone": phone, "body": "Accept"}).json()
-    assert accepted["handed_off"] is True and accepted["handoff_reason"] == "PROPOSAL_ACCEPTED"
+    change = test_client.post(
+        "/dev/simulate", json={"phone": phone, "body": "Please add a Slack alert when a new booking comes in"}
+    ).json()
+    assert change["workflow_step"] == "REVISING" and "updating your proposal" in change["reply"]
+    assert run_pending_jobs() == 1
     with get_session_factory()() as db:
-        handoff = db.scalars(select(Handoff)).one()
-        assert proposal_token in handoff.summary and "Client wrote: Accept" in handoff.summary
+        v1, v2 = db.scalars(select(Proposal).order_by(Proposal.version)).all()
+        assert (v1.status, v2.status) == ("SUPERSEDED", "SENT") and v1.ref == v2.ref and v2.version == 2
+        assert [r["id"] for r in v2.requests] == ["R1", "R2", "R3"]
+        assert v2.requests[2]["text"].startswith("Please add a Slack alert") and v2.requests[2]["source"] == "message"
+        assert sorted(c["request_id"] for c in v2.draft["request_coverage"]) == ["R1", "R2", "R3"]
+        v2_token, v2_id, v2_hash = v2.token, v2.id, v2.content_hash
+    replay = test_client.post("/dev/simulate", json={"phone": phone, "body": "DONE"}).json()
+    assert "Your updated proposal (v2) is ready" in replay["reply"] and v2_token in replay["reply"]
+    page = test_client.get(f"/proposal/{v2_token}").text
+    assert "What changed in version 2" in page and "R3" in page
+    old_page = test_client.get(f"/proposal/{proposal_token}")
+    assert old_page.status_code == 200 and "replaced by version 2" in old_page.text
+
+    # Accept -> CONFIRM locks exactly version 2
+    accept = test_client.post("/dev/simulate", json={"phone": phone, "body": "Accept"}).json()
+    assert accept["workflow_step"] == "AWAITING_SCOPE_CONFIRM"
+    assert "v2" in accept["reply"] and "Reply CONFIRM" in accept["reply"] and v2_token in accept["reply"]
+    assert [b["title"] for b in accept["reply_buttons"]] == ["CONFIRM", "Request changes"]
+    confirm = test_client.post("/dev/simulate", json={"phone": phone, "body": "CONFIRM"}).json()
+    assert confirm["workflow_step"] == "ACCEPTED" and "is locked" in confirm["reply"]
+    with get_session_factory()() as db:
+        acceptance = db.scalars(select(Acceptance)).one()
+        assert acceptance.proposal_id == v2_id and acceptance.version == 2 and acceptance.content_hash == v2_hash
+        assert acceptance.confirm_message_sid.startswith("SIM-")
+        assert db.get(Proposal, v2_id).status == "ACCEPTED"
+        assert db.scalars(select(Handoff)).all() == []
+    later = test_client.post("/dev/simulate", json={"phone": phone, "body": "hello?"}).json()
+    assert later["workflow_step"] == "ACCEPTED" and "locked" in later["reply"]
+    accepted_page = test_client.get(f"/proposal/{v2_token}").text
+    assert "Phase 1 of this version was confirmed" in accepted_page
 
 
 def test_chat_text_intake_asks_only_for_missing_fields(test_client: TestClient) -> None:

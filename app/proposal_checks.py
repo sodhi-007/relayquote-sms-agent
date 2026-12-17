@@ -7,7 +7,7 @@ the AI in a repair round, so they are written as instructions the AI can act on.
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Iterable, Optional
 
 from app.schemas import ProposalDraft, SpecificRequest
 
@@ -73,6 +73,8 @@ def _texts(draft: ProposalDraft) -> Iterable[tuple[str, str]]:
     for name in ("constraints", "assumptions", "phase1_deliverables"):
         for i, text in enumerate(getattr(draft, name), start=1):
             yield f"{name}[{i}]", text
+    for note in draft.revision_notes:
+        yield f"{note.change_id} revision note", note.explanation
 
 
 def validate_draft(
@@ -80,10 +82,12 @@ def validate_draft(
     requests: list[SpecificRequest],
     catalog_ids: set[str],
     client_text: str = "",
+    change_ids: Optional[list[str]] = None,
 ) -> list[str]:
     """Return every problem found (empty list = the draft can be priced and sent).
 
     ``client_text`` is everything the client wrote; amounts found there may be quoted back.
+    ``change_ids`` (C1, C2, ...) are the changes a revision must answer, one note each.
     """
     errors: list[str] = []
     request_ids = [r.id for r in requests]
@@ -140,6 +144,21 @@ def validate_draft(
         elif seen[rid] > 1:
             errors.append(f"Request {rid} is answered {seen[rid]} times; keep exactly one entry.")
 
+    # 2b. A revision answers every requested change exactly once.
+    changes = list(change_ids or [])
+    noted: dict[str, int] = {}
+    for note in draft.revision_notes:
+        noted[note.change_id] = noted.get(note.change_id, 0) + 1
+        if note.change_id not in changes:
+            errors.append(f"revision_notes mentions {note.change_id}, which is not one of the requested changes.")
+        elif len(note.explanation.strip()) < 15:
+            errors.append(f"{note.change_id} needs a real explanation of what changed.")
+    for cid in changes:
+        if noted.get(cid, 0) == 0:
+            errors.append(f"Change {cid} is not answered; add exactly one revision_notes entry for it.")
+        elif noted[cid] > 1:
+            errors.append(f"Change {cid} is answered {noted[cid]} times; keep exactly one entry.")
+
     # 3. Discovery items.
     if len(draft.discovery_items) > MAX_DISCOVERY_ITEMS:
         errors.append(f"Use at most {MAX_DISCOVERY_ITEMS} discovery items.")
@@ -179,4 +198,27 @@ def validate_draft(
         if not where.endswith(("executive_summary", "how_it_works")) and len(text) > MAX_TEXT_CHARS:
             errors.append(f"{where} must be at most {MAX_TEXT_CHARS} characters.")
 
+    return errors
+
+
+MAX_ANSWER_CHARS = 400
+
+
+def check_answer(answer: str, allowed_text: str) -> list[str]:
+    """Rules for the AI's answer to a client's question about their proposal.
+
+    ``allowed_text`` is the proposal (with its prices) plus what the client wrote: an amount may
+    be quoted only if it appears there.
+    """
+    errors: list[str] = []
+    text = (answer or "").strip()
+    if not text:
+        return ["The answer is empty."]
+    if len(text) > MAX_ANSWER_CHARS:
+        errors.append(f"The answer must be at most {MAX_ANSWER_CHARS} characters.")
+    invented = _invented_amounts(text, allowed_text)
+    if invented:
+        errors.append(f"The answer mentions the amount {invented[0]!r}, which is not in the proposal.")
+    if _PROMISE_RE.search(text):
+        errors.append("The answer makes an absolute promise.")
     return errors

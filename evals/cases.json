@@ -390,9 +390,9 @@
     }
   },
   {
-    "id": "prop_06_accept_goes_to_angad",
-    "category": "Proposal Agent",
-    "description": "Tapping Accept on the proposal hands the conversation to Angad to lock scope and send the contract (Phase 2 interim).",
+    "id": "prop_06_accept_then_confirm_locks_scope",
+    "category": "Negotiation & Closing",
+    "description": "Accept asks the client to CONFIRM the Phase 1 scope (no AI call); CONFIRM locks that exact version (acceptance row with its hash) and moves to ACCEPTED.",
     "phone": "+14165552106",
     "steps": [
       {
@@ -420,13 +420,23 @@
         "action": "simulate",
         "body": "Accept",
         "expect_llm_called": false
+      },
+      {
+        "action": "simulate",
+        "body": "CONFIRM",
+        "expect_llm_called": false
       }
     ],
     "assertions": {
-      "workflow_step": "HANDED_OFF",
-      "handed_off": true,
-      "handoff_reason": "PROPOSAL_ACCEPTED",
-      "reply_contains": "phase 1 scope"
+      "workflow_step": "ACCEPTED",
+      "handed_off": false,
+      "step_3_reply_contains": "Reply CONFIRM",
+      "reply_contains": "is locked",
+      "proposal": {
+        "status": "ACCEPTED",
+        "requests": 2
+      },
+      "accepted_version": 1
     }
   },
   {
@@ -783,6 +793,210 @@
     "assertions": {
       "workflow_step": "AWAITING_INTAKE",
       "check_markdown_stripper": true
+    }
+  },
+  {
+    "id": "neg_01_change_request_produces_v2",
+    "category": "Negotiation & Closing",
+    "description": "A typed change request is classified, queued as a revision and answered with version 2: the new request becomes R3 and is answered; v1 is marked superseded.",
+    "phone": "+14165552111",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "Can you also add a Slack alert when a big order comes in?"
+      },
+      {
+        "action": "run_jobs",
+        "expect_ran": 1
+      },
+      {
+        "action": "simulate",
+        "body": "DONE",
+        "expect_llm_called": false
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "step_3_reply_contains": "updating your proposal",
+      "reply_contains": "updated proposal (v2)",
+      "proposal": {
+        "status": "SENT",
+        "requests": 3,
+        "version": 2
+      }
+    }
+  },
+  {
+    "id": "neg_02_not_interested_closes_for_good",
+    "category": "Negotiation & Closing",
+    "description": "Not interested asks for a one-tap confirmation; Yes closes the request (REJECTED), the proposal is marked rejected and later messages get no automated follow-up.",
+    "phone": "+14165552112",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "Not interested",
+        "expect_llm_called": false
+      },
+      {
+        "action": "simulate",
+        "body": "Yes, close it",
+        "expect_llm_called": false
+      },
+      {
+        "action": "run_jobs",
+        "expect_ran": 0
+      },
+      {
+        "action": "simulate",
+        "body": "Can you add Slack after all?",
+        "expect_llm_called": false
+      }
+    ],
+    "assertions": {
+      "workflow_step": "REJECTED",
+      "step_3_reply_contains": "Close your request?",
+      "step_4_reply_contains": "won't hear from us again",
+      "reply_contains": "closed",
+      "proposal": {
+        "status": "REJECTED",
+        "requests": 2
+      }
+    }
+  },
+  {
+    "id": "neg_03_question_answered_without_handoff",
+    "category": "Negotiation & Closing",
+    "description": "A question about the proposal is answered from the proposal itself (checked for invented prices); the client stays in PROPOSAL_SENT and Angad is not pulled in.",
+    "phone": "+14165552113",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "What does UC1 include?"
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "handed_off": false,
+      "reply_contains": "phase 1 deliverables",
+      "last_llm_called": true
+    }
+  },
+  {
+    "id": "neg_04_revise_then_lock_v2",
+    "category": "Negotiation & Closing",
+    "description": "Change request -> v2 -> Accept -> CONFIRM locks version 2, not version 1.",
+    "phone": "+14165552114",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "simulate",
+        "body": "Please remove the daily summary email, we no longer need R2"
+      },
+      {
+        "action": "run_jobs",
+        "expect_ran": 1
+      },
+      {
+        "action": "simulate",
+        "body": "Accept"
+      },
+      {
+        "action": "simulate",
+        "body": "CONFIRM"
+      }
+    ],
+    "assertions": {
+      "workflow_step": "ACCEPTED",
+      "step_5_reply_contains": "v2",
+      "proposal": {
+        "status": "ACCEPTED",
+        "requests": 1,
+        "version": 2
+      },
+      "accepted_version": 2
     }
   }
 ]

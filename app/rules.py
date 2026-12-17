@@ -298,6 +298,16 @@ _FRUSTRATED_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# Steps after which the client must never get another automated message.
+CLOSED_STEPS: frozenset[str] = frozenset({"REJECTED", "ARCHIVED"})
+
+
+def can_send(conversation: Any) -> bool:
+    """The kill switch, checked by every automated send: the client is opted in and the
+    request is not closed. Replies to the client's own message are not automated sends."""
+    return conversation.consent_status == "OPTED_IN" and conversation.workflow_step not in CLOSED_STEPS
+
+
 def detect_handoff_intent(text: str) -> Optional[tuple[str, str]]:
     """Deterministic escalation check for explicit human/Angad requests or frustrated users."""
     if not text:

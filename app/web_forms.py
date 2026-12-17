@@ -15,12 +15,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db import Conversation, Proposal, Quote, get_db
+from app.db import Acceptance, Conversation, Proposal, Quote, get_db
 from app.engine import apply_intake
 from app.ingest import send_proactive_sms
 from app.intake import FIELD_LABELS, REQUIRED_INTAKE_FIELDS, extracted_from_form
 from app.intake_docs import XLSX_MIME
-from app.proposal_service import PdfUnavailable, pdf_filename, render_proposal_html, render_proposal_pdf
+from app.proposal_service import (
+    PdfUnavailable,
+    build_proposal_url,
+    pdf_filename,
+    render_proposal_html,
+    render_proposal_pdf,
+)
 from app.rules import get_logger
 from app.schemas import IntakeFormInput, QuoteDetailResponse
 
@@ -162,8 +168,8 @@ _CHAT_HTML = r"""<!doctype html>
     let polling = null;   // the background check in flight, if any
     let lastPending = null; // latest automatic message already accounted for
     // Steps where something can happen without the client typing: the web form is submitted in
-    // another tab, or the proposal agent finishes.
-    const WATCH_STEPS = ["AWAITING_INTAKE", "DRAFTING"];
+    // another tab, or the proposal agent finishes a first draft or a revision.
+    const WATCH_STEPS = ["AWAITING_INTAKE", "DRAFTING", "REVISING"];
     const POLL_MS = 5000;
 
     function escapeHtml(s) {
@@ -193,7 +199,7 @@ _CHAT_HTML = r"""<!doctype html>
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
-    function renderChips(step) {
+    function renderChips(step, buttons) {
       const sampleIntake = [
         "Business description: 3-location family dental clinic in Toronto",
         "Workflows: booking appointments and answering patient questions on WhatsApp",
@@ -206,16 +212,21 @@ _CHAT_HTML = r"""<!doctype html>
         INITIAL_CONTACT: ["Hello"],
         AWAITING_INTAKE: [sampleIntake, "Speak with Angad"],
         DRAFTING: ["Speak with Angad"],
-        PROPOSAL_SENT: ["Accept", "Request changes", "Not interested"],
+        PROPOSAL_SENT: ["Accept", "Request changes", "Can you also add Slack alerts for new bookings?", "Not interested"],
+        REVISING: ["Speak with Angad", "Not interested"],
+        AWAITING_SCOPE_CONFIRM: ["CONFIRM", "Request changes"],
+        ACCEPTED: ["Speak with Angad"],
+        REJECTED: ["Hello"],
         HANDED_OFF: ["STOP", "START"],
       };
-      const list = presets[step] || ["Hello", "STOP"];
+      // The agent's own quick replies (WhatsApp buttons) win over the presets.
+      const list = buttons && buttons.length ? buttons.map((b) => b.title) : (presets[step] || ["Hello", "STOP"]);
       chipsEl.innerHTML = "";
       list.forEach((label) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "chip";
-        btn.textContent = label.length > 40 ? "Send sample business details" : label;
+        btn.textContent = label.includes("\n") ? "Send sample business details" : label;
         btn.onclick = () => sendMessage(label);
         chipsEl.appendChild(btn);
       });
@@ -239,7 +250,7 @@ _CHAT_HTML = r"""<!doctype html>
           return;
         }
         const data = await resp.json();
-        setStep(data.workflow_step, data.client_type);
+        setStep(data.workflow_step, data.client_type, data.reply_buttons);
 
         if (data.reply) {
           const meta = `${data.workflow_step} · ${data.consent_status} · llm=${data.llm_called}`;
@@ -262,10 +273,10 @@ _CHAT_HTML = r"""<!doctype html>
       sendMessage(inputEl.value);
     });
 
-    function setStep(step, clientType) {
+    function setStep(step, clientType, buttons) {
       currentStep = step;
       stepBadge.textContent = step + (clientType ? " · " + clientType : "");
-      renderChips(step);
+      renderChips(step, buttons);
       schedulePoll();
     }
 
@@ -571,12 +582,36 @@ def _published_proposal(db: Session, token: str) -> Proposal:
     return proposal
 
 
+def _proposal_notice(db: Session, proposal: Proposal) -> str:
+    """A note at the top of a version that is no longer the one on offer (escaped HTML)."""
+    if proposal.status == "SUPERSEDED":
+        newest = db.scalar(
+            select(Proposal)
+            .where(Proposal.conversation_id == proposal.conversation_id, Proposal.status.in_(("SENT", "ACCEPTED", "REJECTED")))
+            .order_by(Proposal.version.desc())
+        )
+        if newest is not None:
+            link = html.escape(build_proposal_url(newest), quote=True)
+            return (
+                f"This is version {proposal.version}. It was replaced by version {newest.version}: "
+                f"<a href='{link}'>see the latest version</a>."
+            )
+        return f"This is version {proposal.version}. It was replaced by a newer version."
+    if proposal.status == "ACCEPTED":
+        acceptance = db.scalar(select(Acceptance).where(Acceptance.proposal_id == proposal.id))
+        when = f" on {acceptance.confirmed_at:%B %d, %Y}" if acceptance else ""
+        return f"Phase 1 of this version was confirmed{html.escape(when)}. Angad will send the contract."
+    if proposal.status == "REJECTED":
+        return "This request was closed. Message us anytime to start a new one."
+    return ""
+
+
 # The .pdf route must be registered before /proposal/{token}, which would also match "x.pdf".
 @router.get("/proposal/{token}.pdf")
 def get_proposal_pdf(token: str, db: Session = Depends(get_db)) -> Response:
     proposal = _published_proposal(db, token)
     try:
-        pdf = render_proposal_pdf(proposal)
+        pdf = render_proposal_pdf(proposal, notice_html=_proposal_notice(db, proposal))
     except PdfUnavailable:
         raise HTTPException(status_code=503, detail="PDF is temporarily unavailable; open the web version instead.")
     return Response(
@@ -594,7 +629,7 @@ def get_proposal_pdf(token: str, db: Session = Depends(get_db)) -> Response:
 def get_proposal_page(token: str, db: Session = Depends(get_db)) -> HTMLResponse:
     proposal = _published_proposal(db, token)
     return HTMLResponse(
-        content=render_proposal_html(proposal),
+        content=render_proposal_html(proposal, notice_html=_proposal_notice(db, proposal)),
         headers={"Cache-Control": "private, no-store", "X-Robots-Tag": "noindex"},
     )
 
