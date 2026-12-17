@@ -295,13 +295,15 @@ Slow work (reading WhatsApp files, drafting and revising proposals, owner emails
 
 ### Deploying to Azure
 
-Production runs on the Azure for Students subscription: everything is paid from its credit, and no card is on file, so nothing can be charged. When the credit or the 12 months run out, the resources stop until the subscription is upgraded to pay-as-you-go.
+While the product is being built and tested, it runs on the Azure for Students subscription: hosting and the database are paid from its credit, and no card is on file, so nothing can be charged. When the credit or the 12 months run out, the resources stop until the subscription is upgraded. **Before real clients use it, move to a paid plan** (Azure pay-as-you-go, or Railway Hobby): the student offer is meant for learning and non-commercial use.
 
-| Piece | Azure service | Approx. monthly cost (from credit) |
+The AI runs on **OpenAI with your own API key** (prepaid credit). Azure OpenAI is supported too (`AI_PROVIDER=azure_openai` when running the setup script), but only on a subscription with real model quota: Azure for Students allows about 1,000 tokens per minute, less than a single proposal needs.
+
+| Piece | Service | Approx. monthly cost |
 | --- | --- | --- |
-| App (Docker image, Always On so the job worker never sleeps) | App Service, Linux B1, Canada Central | ~$13 |
-| Database | PostgreSQL Flexible Server, Burstable B1ms, 32 GB, Canada Central | ~$13-16 (may be free for 12 months) |
-| AI | Azure OpenAI: `gpt-4o-mini` (chat) and `gpt-4o` (proposals) | pay per use |
+| App (Docker image, Always On so the job worker never sleeps) | Azure App Service, Linux B1, Canada Central | ~$13 from the student credit |
+| Database | Azure PostgreSQL Flexible Server, Burstable B1ms, 32 GB, Canada Central | ~$13-16 from the credit (may be free for 12 months) |
+| AI | OpenAI: `gpt-4o-mini` for chat and, while testing, proposals (switch `PROPOSAL_MODEL` to `gpt-4o` for better proposals) | pay per use from your OpenAI credit: under 1 cent per proposal on `gpt-4o-mini`, roughly 5-10 cents on `gpt-4o` |
 
 **One-time setup** (about 15 minutes):
 1. Merge to `main` once so GitHub Actions builds the first image (`ghcr.io/sodhi-007/relayquote-sms-agent:<commit>`). The deploy step is skipped until Azure exists.
@@ -311,13 +313,13 @@ Production runs on the Azure for Students subscription: everything is paid from 
    az login
    bash scripts/azure_setup.sh
    ```
-   It creates the resource group `angad-ai`, the database, Azure OpenAI with both model deployments, the App Service and all app settings. It generates every password and key itself, asks for the alert email and Gmail App Password, and connects GitHub deploys (publish profile secret plus `AZURE_WEBAPP_NAME` / `AZURE_WEBAPP_URL` variables). Re-running it keeps existing resources and secrets.
+   It creates the resource group `angad-ai`, the database, the App Service and all app settings. It asks for your OpenAI API key (hidden while you type), the alert email and the Gmail App Password (both optional), generates every other password and key itself, and connects GitHub deploys (publish profile secret plus `AZURE_WEBAPP_NAME` / `AZURE_WEBAPP_URL` variables). Re-running it keeps existing resources and secrets.
 4. Open `https://<your-app>.azurewebsites.net/health` (the first start takes a few minutes). Then turn on the real AI:
    `az webapp config appsettings set -g angad-ai -n <your-app> --settings MOCK_LLM=false`
 
 **After that, every merge to `main` deploys itself**: tests and evals run, the image is built and pushed, App Service switches to it, and the health check must pass. Database migrations run on startup.
 
-Useful commands: `az webapp log tail -g angad-ai -n <your-app>` (live logs), `az webapp restart -g angad-ai -n <your-app>`, and the app settings under **App Service → Settings → Environment variables** in the portal. If a model deployment fails for quota reasons, re-run with another region, e.g. `AI_LOCATION=eastus bash scripts/azure_setup.sh`.
+Useful commands: `az webapp log tail -g angad-ai -n <your-app>` (live logs), `az webapp restart -g angad-ai -n <your-app>`, and the app settings under **App Service → Settings → Environment variables** in the portal. To use Azure OpenAI instead of OpenAI (on a subscription with quota), run `AI_PROVIDER=azure_openai bash scripts/azure_setup.sh`; if a model deployment fails for quota reasons, add another region, e.g. `AI_LOCATION=eastus`.
 
 ### Docker Build
 ```bash

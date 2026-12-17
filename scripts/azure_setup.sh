@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# One-time Azure setup for Angad AI Services: App Service (Docker) + PostgreSQL + Azure OpenAI.
+# One-time Azure setup for Angad AI Services: App Service (Docker) + PostgreSQL, with the AI on
+# OpenAI (your API key, the default) or optionally Azure OpenAI (AI_PROVIDER=azure_openai; needs a
+# subscription with model quota: Azure for Students has too little to write proposals).
 #
 # Run it yourself in a Terminal window (not through an assistant): it generates passwords and keys
 # and shows a few of them once, for you to save in your password manager.
@@ -7,13 +9,16 @@
 #   bash scripts/azure_setup.sh
 #
 # Safe to re-run: existing resources are kept, and secrets that are already set are not replaced.
-# Override any default with an environment variable, e.g. AI_LOCATION=eastus bash scripts/azure_setup.sh
+# Override any default with an environment variable, e.g. LOCATION=eastus bash scripts/azure_setup.sh
 set -euo pipefail
 
 SUBSCRIPTION="${SUBSCRIPTION:-Azure for Students}"
 RG="${RG:-angad-ai}"
 LOCATION="${LOCATION:-canadacentral}"          # app + database (data stays in Canada)
-AI_LOCATION="${AI_LOCATION:-canadaeast}"       # Azure OpenAI region
+AI_PROVIDER="${AI_PROVIDER:-openai}"            # openai (default) | azure_openai
+OPENAI_CHAT_MODEL="${OPENAI_CHAT_MODEL:-gpt-4o-mini}"
+OPENAI_PROPOSAL_MODEL="${OPENAI_PROPOSAL_MODEL:-gpt-4o-mini}"   # gpt-4o later, for better proposals
+AI_LOCATION="${AI_LOCATION:-canadaeast}"       # Azure OpenAI region (AI_PROVIDER=azure_openai only)
 DB_SERVER="${DB_SERVER:-angad-ai-db-$(whoami | tr -cd 'a-z0-9' | head -c 6)}"
 DB_NAME="${DB_NAME:-relayquote}"
 DB_ADMIN="${DB_ADMIN:-angadadmin}"
@@ -38,7 +43,9 @@ az account set --subscription "$SUBSCRIPTION"
 note "Using subscription: $(az account show --query name -o tsv)"
 
 step "Registering the Azure services this needs (first time only, can take a few minutes)"
-for ns in Microsoft.Web Microsoft.DBforPostgreSQL Microsoft.CognitiveServices; do
+NAMESPACES="Microsoft.Web Microsoft.DBforPostgreSQL"
+[ "$AI_PROVIDER" = "azure_openai" ] && NAMESPACES="$NAMESPACES Microsoft.CognitiveServices"
+for ns in $NAMESPACES; do
   az provider register --namespace "$ns" --wait >/dev/null
 done
 
@@ -64,7 +71,20 @@ else
 fi
 az postgres flexible-server db create -g "$RG" -s "$DB_SERVER" -d "$DB_NAME" -o none 2>/dev/null || true
 
-# --- Azure OpenAI ------------------------------------------------------------------------------
+# --- AI --------------------------------------------------------------------------------------
+AI_SETTINGS=()
+if [ "$AI_PROVIDER" = "openai" ]; then
+  step "AI: OpenAI ($OPENAI_CHAT_MODEL for chat, $OPENAI_PROPOSAL_MODEL for proposals)"
+  AI_SETTINGS=("LLM_PROVIDER=openai" "OPENAI_MODEL=$OPENAI_CHAT_MODEL" "PROPOSAL_MODEL=$OPENAI_PROPOSAL_MODEL")
+  CURRENT_KEY_SET="$(az webapp config appsettings list -g "$RG" -n "${APP:-none}" --query "[?name=='OPENAI_API_KEY'].name" -o tsv 2>/dev/null || true)"
+  if [ -z "$CURRENT_KEY_SET" ]; then
+    printf '   OpenAI API key (sk-..., not shown; leave empty to keep the current one or add it later): '
+    read -rs OPENAI_KEY; echo
+    [ -n "$OPENAI_KEY" ] && AI_SETTINGS+=("OPENAI_API_KEY=$OPENAI_KEY")
+  else
+    note "OPENAI_API_KEY already set, kept."
+  fi
+else
 step "Azure OpenAI $AI_ACCOUNT in $AI_LOCATION"
 if ! az cognitiveservices account show -g "$RG" -n "$AI_ACCOUNT" >/dev/null 2>&1; then
   az cognitiveservices account create -g "$RG" -n "$AI_ACCOUNT" -l "$AI_LOCATION" \
@@ -88,6 +108,11 @@ deploy_model "$CHAT_DEPLOYMENT" gpt-4o-mini "$CHAT_MODEL_VERSION"
 deploy_model "$PROPOSAL_DEPLOYMENT" gpt-4o "$PROPOSAL_MODEL_VERSION"
 AI_ENDPOINT="$(az cognitiveservices account show -g "$RG" -n "$AI_ACCOUNT" --query properties.endpoint -o tsv)"
 AI_KEY="$(az cognitiveservices account keys list -g "$RG" -n "$AI_ACCOUNT" --query key1 -o tsv)"
+AI_SETTINGS=(
+  "LLM_PROVIDER=azure_openai" "AZURE_OPENAI_ENDPOINT=$AI_ENDPOINT" "AZURE_OPENAI_API_KEY=$AI_KEY"
+  "OPENAI_MODEL=$CHAT_DEPLOYMENT" "PROPOSAL_MODEL=$PROPOSAL_DEPLOYMENT"
+)
+fi
 
 # --- App Service -------------------------------------------------------------------------------
 step "App Service plan $PLAN (Linux B1)"
@@ -114,12 +139,8 @@ has() { printf '%s\n' "$EXISTING" | grep -qx "$1"; }
 SETTINGS=(
   "WEBSITES_PORT=8000"
   "PUBLIC_BASE_URL=$URL"
-  "LLM_PROVIDER=azure_openai"
-  "AZURE_OPENAI_ENDPOINT=$AI_ENDPOINT"
-  "AZURE_OPENAI_API_KEY=$AI_KEY"
-  "OPENAI_MODEL=$CHAT_DEPLOYMENT"
-  "PROPOSAL_MODEL=$PROPOSAL_DEPLOYMENT"
   "VERIFY_TWILIO_SIGNATURE=true"
+  ${AI_SETTINGS[@]+"${AI_SETTINGS[@]}"}
 )
 has MOCK_LLM || SETTINGS+=("MOCK_LLM=true")                 # switch to false after the first check
 has DEMO_CHAT_ENABLED || SETTINGS+=("DEMO_CHAT_ENABLED=true")
