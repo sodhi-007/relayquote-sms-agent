@@ -21,6 +21,7 @@ from app.config import clear_settings_cache, get_settings, normalize_database_ur
 from app.db import (
     Conversation,
     Handoff,
+    Job,
     Message,
     Quote,
     RequirementsSubmission,
@@ -79,6 +80,7 @@ def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     if external_db:
         with get_session_factory()() as session:
+            session.query(Job).delete()
             session.query(Quote).delete()
             session.query(RequirementsSubmission).delete()
             session.query(Handoff).delete()

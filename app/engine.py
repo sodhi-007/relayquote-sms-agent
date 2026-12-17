@@ -28,6 +28,7 @@ from app.rules import (
     get_logger,
     parse_use_case_selection,
 )
+from app.notify import notify_owner
 from app.schemas import ClientType, SizingParameters, UseCaseRecord
 
 logger = get_logger("angad_ai.engine")
@@ -93,6 +94,12 @@ def handoff_to_human(
         summary=full_summary,
     )
     db.add(handoff)
+    notify_owner(
+        db,
+        f"Client handoff: {reason}",
+        f"A client conversation needs you.\n\n{full_summary}\n\nConversation ID: {conversation.id}",
+        conversation=conversation,
+    )
     db.commit()
 
     template = _HANDOFF_REPLIES.get(

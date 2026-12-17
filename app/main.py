@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -19,6 +20,7 @@ from app.db import Conversation, ensure_utc, get_db, init_db, utcnow
 from app.engine import ACTIVE_FOLLOWUP_STEPS, build_followup_nudge
 from app.ingest import process_inbound_sms, verify_twilio_signature
 from app.llm_client import close_http_client
+import app.notify  # noqa: F401  (registers the notify_owner job handler)
 from app.rules import get_logger
 from app.schemas import (
     FollowupItem,
@@ -28,6 +30,7 @@ from app.schemas import (
     SimulateResponse,
 )
 from app.web_forms import router as web_forms_router
+from app.worker import start_worker, stop_worker
 from app.whatsapp_cloud import (
     parse_inbound_messages,
     send_whatsapp_text,
@@ -41,10 +44,21 @@ logger = get_logger("angad_ai.api")
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
+    settings = get_settings()
+    if settings.worker_enabled:
+        start_worker(settings.worker_poll_seconds)
     try:
         yield
     finally:
+        stop_worker()
         close_http_client()
+
+
+def _require_api_key(request: Request, expected: str) -> None:
+    """Reject the request unless X-Api-Key matches. An empty expected key always rejects."""
+    supplied = request.headers.get("X-Api-Key", "")
+    if not expected or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Missing or invalid X-Api-Key")
 
 
 app = FastAPI(
@@ -205,9 +219,17 @@ def whatsapp_webhook(
 @app.post("/dev/simulate", response_model=SimulateResponse)
 def dev_simulate(
     payload: SimulateRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> SimulateResponse:
-    """Local/remote simulation endpoint executing the identical SMS intake pipeline."""
+    """Local/remote simulation endpoint executing the identical SMS intake pipeline.
+
+    Open while DEMO_CHAT_ENABLED=true, because the public /chat page calls it. Simulated phones use
+    a separate hash salt, so they can never reach a real WhatsApp or SMS conversation.
+    """
+    settings = get_settings()
+    if not settings.demo_chat_enabled:
+        _require_api_key(request, settings.dev_api_key)
     message_sid = payload.message_sid or f"SIM-{uuid.uuid4().hex}"
     return process_inbound_sms(
         db=db,
@@ -221,16 +243,19 @@ def dev_simulate(
 
 @app.post("/jobs/followups", response_model=FollowupResponse)
 def run_followups(
+    request: Request,
     payload: Optional[FollowupRequest] = Body(default=None),
     idle_hours: Optional[float] = None,
     tenant_id: Optional[str] = None,
     db: Session = Depends(get_db),
 ) -> FollowupResponse:
     """Query idle OPTED_IN active conversations and return polite follow-up nudges."""
+    settings = get_settings()
+    if settings.jobs_api_key:
+        _require_api_key(request, settings.jobs_api_key)
     req = payload or FollowupRequest()
     effective_hours = idle_hours if idle_hours is not None else req.idle_hours
     effective_tenant = tenant_id if tenant_id is not None else req.tenant_id
-    settings = get_settings()
 
     cutoff = utcnow() - timedelta(hours=effective_hours)
     stmt = select(Conversation).where(

@@ -1,8 +1,8 @@
 # Angad AI Services — Automated Evaluation Report
 
-- **Generated:** 2026-11-29 23:13:25 UTC
+- **Generated:** 2026-12-17 05:17:18 UTC
 - **Mode:** `MOCK_LLM=true`
-- **Database:** `SQLite isolated (sqlite:////var/folders/61/ptqn2m6x00x18xc8bhsmblym0000gn/T/angad_ai_evals__w0dhgdv/angad_ai_evals.db)`
+- **Database:** `SQLite isolated (sqlite:////var/folders/61/ptqn2m6x00x18xc8bhsmblym0000gn/T/angad_ai_evals_xmjcc01b/angad_ai_evals.db)`
 - **Overall Score:** **18/18 (100.0%)**
 - **Target Benchmark:** >= 95.0% (PASS)
 

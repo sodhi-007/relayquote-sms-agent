@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 import uuid
@@ -128,7 +129,12 @@ def main() -> int:
         client: Any = TestClient(app)
         mode_label = "in-process (sqlite:///./angad_ai_cli.db)"
     else:
-        client = httpx.Client(base_url=args.url.rstrip("/"), timeout=20.0)
+        api_key = os.environ.get("JOBS_API_KEY") or os.environ.get("DEV_API_KEY") or ""
+        client = httpx.Client(
+            base_url=args.url.rstrip("/"),
+            timeout=20.0,
+            headers={"X-Api-Key": api_key} if api_key else None,
+        )
         mode_label = f"HTTP ({args.url})"
 
     _print_banner(mode_label, phone, tenant_id)

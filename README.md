@@ -159,6 +159,22 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | `WHATSAPP_DISPLAY_NUMBER` | Optional E.164 test number; adds a WhatsApp button to `/chat`. |
 | `TWILIO_ACCOUNT_SID` | Enables automatic post-form replies with the auth token and signature verification. The signed inbound `To` supplies the SMS or WhatsApp sender. Web chat users can send `DONE` in their browser. |
 | `PHONE_HASH_SALT` / `PHONE_ENCRYPTION_KEY` | PIPEDA hashing salt and Fernet key for encrypted phone storage (never logged). |
+| `JOBS_API_KEY` | Required as `X-Api-Key` on `/jobs/*` when set. Set it in production. |
+| `DEMO_CHAT_ENABLED` / `DEV_API_KEY` | `/dev/simulate` is open while the demo chat is enabled (default). Set `DEMO_CHAT_ENABLED=false` to require `DEV_API_KEY`. |
+| `WORKER_ENABLED` / `WORKER_POLL_SECONDS` | Background job worker thread inside the app (default on, polls every 5 s). |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` / `OWNER_EMAIL` | Email to Angad on handoffs. Off until `SMTP_HOST` and `OWNER_EMAIL` are set. |
+| `PORTFOLIO_URL` / `PROPOSAL_DEADLINE_MIN` | Proposal agent settings (portfolio link; minutes before falling back to Angad). |
+
+### Database migrations and background jobs
+
+The app applies [Alembic](https://alembic.sqlalchemy.org/) migrations from `app/migrations/` on startup, so Railway needs no separate migrate step. A database created before Alembic (the live Railway one) is detected, brought up to the `0001` baseline, stamped, and then upgraded. To add a migration after changing `app/db.py`:
+
+```bash
+DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic upgrade head
+DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic revision --autogenerate -m "describe change"
+```
+
+Slow work (owner emails now, proposal drafting next) runs as rows in the `jobs` table, handled by a worker thread started with the app (`app/worker.py`). Failed jobs retry after 1, 3 and 9 minutes. A job past its deadline runs its fallback instead, and a job interrupted by a restart is picked up again after 5 minutes.
 
 ### Docker Build
 ```bash

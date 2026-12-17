@@ -178,6 +178,9 @@ class JSONLogFormatter(logging.Formatter):
             "client_type",
             "handoff_reason",
             "detail",
+            "job_kind",
+            "job_id",
+            "attempt",
         ):
             val = getattr(record, optional_key, None)
             if val is not None:

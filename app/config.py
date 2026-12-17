@@ -58,6 +58,28 @@ class Settings(BaseSettings):
     phone_encryption_key: str = ""
     eval_llm_judge: bool = False
 
+    # Proposal agent
+    portfolio_url: str = ""
+    proposal_deadline_min: int = 25  # fall back to Angad if no proposal is out by then
+
+    # Endpoint protection. JOBS_API_KEY guards /jobs/*; DEV_API_KEY guards /dev/simulate
+    # whenever DEMO_CHAT_ENABLED=false (the public /chat demo page calls /dev/simulate).
+    jobs_api_key: str = ""
+    dev_api_key: str = ""
+    demo_chat_enabled: bool = True
+
+    # Background job worker (thread started with the app)
+    worker_enabled: bool = True
+    worker_poll_seconds: float = 5.0
+
+    # Email notifications to Angad (handoffs, failovers, acceptances). Disabled until set.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    owner_email: str = ""
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _normalize_db_url(cls, value: str) -> str:
@@ -75,6 +97,10 @@ class Settings(BaseSettings):
             and self.twilio_account_sid.strip()
             and self.twilio_auth_token.strip()
         )
+
+    @property
+    def email_enabled(self) -> bool:
+        return bool(self.smtp_host.strip() and self.owner_email.strip())
 
     @property
     def whatsapp_cloud_enabled(self) -> bool:

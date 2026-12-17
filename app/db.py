@@ -5,14 +5,19 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
 from sqlalchemy import (
     JSON,
     Boolean,
+    Connection,
     DateTime,
     Engine,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -228,6 +233,44 @@ class Quote(Base):
     conversation: Mapped[Conversation] = relationship(back_populates="quotes")
 
 
+class Job(Base):
+    """Durable background job (proposal drafting, owner emails). Claimed by app.worker."""
+
+    __tablename__ = "jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_TENANT_ID, index=True
+    )
+    conversation_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="queued"
+    )  # queued | running | done | failed
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    run_after: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    __table_args__ = (Index("ix_jobs_status_run_after", "status", "run_after"),)
+
+
 _engine: Optional[Engine] = None
 _session_factory: Optional[sessionmaker[Session]] = None
 
@@ -268,8 +311,19 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+BASELINE_REVISION = "0001"
+_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+
+def _alembic_config(connection: Connection) -> AlembicConfig:
+    cfg = AlembicConfig()
+    cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
+    cfg.attributes["connection"] = connection
+    return cfg
+
+
 def _ensure_conversation_columns(engine: Engine) -> None:
-    """Idempotently add new nullable columns to an existing conversations table (e.g. live Railway Postgres)."""
+    """Bring a pre-Alembic conversations table (live Railway Postgres) up to the 0001 baseline."""
     inspector = inspect(engine)
     if not inspector.has_table("conversations"):
         return
@@ -288,9 +342,15 @@ def _ensure_conversation_columns(engine: Engine) -> None:
 
 
 def init_db() -> None:
+    """Apply Alembic migrations. A database created before Alembic is stamped at the baseline first."""
     engine = get_engine()
-    Base.metadata.create_all(bind=engine)
-    _ensure_conversation_columns(engine)
+    inspector = inspect(engine)
+    if not inspector.has_table("alembic_version") and inspector.has_table("conversations"):
+        _ensure_conversation_columns(engine)
+        with engine.begin() as conn:
+            alembic_command.stamp(_alembic_config(conn), BASELINE_REVISION)
+    with engine.begin() as conn:
+        alembic_command.upgrade(_alembic_config(conn), "head")
 
 
 def get_db() -> Generator[Session, None, None]:
