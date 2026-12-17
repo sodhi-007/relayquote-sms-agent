@@ -7,7 +7,7 @@ A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a 
 **Build status:** Phases 0-4 are built: foundations, intake, automatic proposal, negotiation (scope lock, rejection), and follow-ups with archiving and an admin view. Going live needs the owner items listed under the [Roadmap](#roadmap).
 
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
-- **Live Railway API:** https://api-production-7a272805.up.railway.app
+- **Hosting:** Azure App Service + Azure Database for PostgreSQL + Azure OpenAI, deployed by GitHub Actions on every merge to `main` (see [Deploying to Azure](#deploying-to-azure)). The earlier Railway deployment is being retired.
 - **Automated Eval Scorecard:** [`evals/REPORT.md`](./evals/REPORT.md)
 
 ---
@@ -111,7 +111,7 @@ The target: a prospect messages in, sends their details, and gets a proposal wit
 
 **Needed from the owner before go-live:**
 - an OpenAI API key, plus a stronger `PROPOSAL_MODEL`;
-- a Meta WhatsApp app with its 4 secrets on Railway;
+- a Meta WhatsApp app with its 4 secrets in the Azure app settings;
 - a Meta utility template for reminders (one body variable, for example "Hi from Angad AI Services. {{1}} Reply STOP to opt out.") approved and named in `WHATSAPP_REMINDER_TEMPLATE`;
 - the `SMTP_*` settings and `OWNER_EMAIL`;
 - `PORTFOLIO_URL`, `JOBS_API_KEY` and `ADMIN_API_KEY`;
@@ -195,7 +195,9 @@ relayquote-sms-agent/
 │   ├── cases.json                 # 33 automated end-to-end scenarios
 │   ├── run_evals.py               # Deterministic + optional LLM-as-a-judge runner
 │   └── REPORT.md                  # Auto-generated scorecard
-├── Dockerfile                     # python:3.12-slim container (no railway.json / railway.toml)
+├── Dockerfile                     # python:3.12-slim container, deployed to Azure App Service
+├── .github/workflows/deploy-azure.yml  # tests -> image on ghcr.io -> Azure App Service
+├── scripts/azure_setup.sh         # one-time Azure setup (run it yourself; generates the secrets)
 ├── docker-compose.yml             # Local PostgreSQL 16
 └── pyproject.toml
 ```
@@ -206,9 +208,9 @@ relayquote-sms-agent/
 
 ### Try the conversation on your phone
 
-Open the [live web chat](https://api-production-7a272805.up.railway.app/chat) and send `Hello`. Open the form link and submit it, or tap **Send sample business details** to type them in chat instead. Either way the agent confirms your proposal is on its way, or lists the fields it still needs. A few seconds later the proposal link appears in the chat by itself (the page checks every 5 seconds while the proposal is being prepared, and reloading keeps the conversation). On WhatsApp you can also send the filled-in template file back.
+Open the live web chat (`https://<your-app>.azurewebsites.net/chat`) and send `Hello`. Open the form link and submit it, or tap **Send sample business details** to type them in chat instead. Either way the agent confirms your proposal is on its way, or lists the fields it still needs. A few seconds later the proposal link appears in the chat by itself (the page checks every 5 seconds while the proposal is being prepared, and reloading keeps the conversation). On WhatsApp you can also send the filled-in template file back.
 
-The live Railway deployment runs an earlier version until it is redeployed (`railway up`). Locally, everything above works offline with `MOCK_LLM=true`. Without an AI key, a simple offline stand-in writes the proposal text, so the wording is generic.
+Locally, everything above works offline with `MOCK_LLM=true`. Without an AI key, a simple offline stand-in writes the proposal text, so the wording is generic.
 
 ### WhatsApp setup (Meta Cloud API, free test number)
 
@@ -217,17 +219,17 @@ WhatsApp is the primary phone channel. Meta's free test number can send the agen
 1. At [developers.facebook.com](https://developers.facebook.com/apps), create an app with the **Connect with customers through WhatsApp** use case (or add the WhatsApp product).
 2. Open **WhatsApp → API Setup**. Copy the **Phone number ID** and generate an access token. Temporary tokens expire quickly, so for a lasting demo create a System User token with `whatsapp_business_messaging` and `whatsapp_business_management`. Add and verify your own phone number as a test recipient.
 3. Copy **App settings → Basic → App secret**.
-4. On Railway, set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, a random `WHATSAPP_VERIFY_TOKEN`, and optionally `WHATSAPP_DISPLAY_NUMBER`.
-5. Open **WhatsApp → Configuration** (or **Use cases → Customize → Configuration**). Set **Callback URL** to `https://api-production-7a272805.up.railway.app/webhooks/whatsapp` and **Verify token** to the same `WHATSAPP_VERIFY_TOKEN`. Click **Verify and save**, then subscribe to the `messages` field.
+4. In the Azure app settings, set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, a random `WHATSAPP_VERIFY_TOKEN`, and optionally `WHATSAPP_DISPLAY_NUMBER`.
+5. Open **WhatsApp → Configuration** (or **Use cases → Customize → Configuration**). Set **Callback URL** to `https://<your-app>.azurewebsites.net/webhooks/whatsapp` and **Verify token** to the same `WHATSAPP_VERIFY_TOKEN`. Click **Verify and save**, then subscribe to the `messages` field.
 6. From your phone, send `Hello` to the test number on WhatsApp.
 
-If replies don't arrive, check `railway logs --service api` for `whatsapp_send_failed`. `meta_error_code=131030` means the recipient isn't in the test number's allowed list. `190` means the access token expired. A `whatsapp_signature_invalid` event means `WHATSAPP_APP_SECRET` is wrong. [Meta: Get started](https://developers.facebook.com/docs/whatsapp/cloud-api/get-started) · [Meta: Webhooks](https://developers.facebook.com/docs/whatsapp/cloud-api/guides/set-up-webhooks)
+If replies don't arrive, check the app's log stream (`az webapp log tail -g angad-ai -n <your-app>`) for `whatsapp_send_failed`. `meta_error_code=131030` means the recipient isn't in the test number's allowed list. `190` means the access token expired. A `whatsapp_signature_invalid` event means `WHATSAPP_APP_SECRET` is wrong. [Meta: Get started](https://developers.facebook.com/docs/whatsapp/cloud-api/get-started) · [Meta: Webhooks](https://developers.facebook.com/docs/whatsapp/cloud-api/guides/set-up-webhooks)
 
 ### Twilio (optional)
 
-For SMS, the sender must support custom two-way messaging. On the Twilio Free Units trial, both SMS and WhatsApp restrict outbound messages to Twilio templates and exclude inline TwiML replies. The trial can forward a real inbound text to Railway and show a successful webhook while the handset receives no agent reply. [Twilio SMS trial](https://www.twilio.com/docs/usage/trials/try-out-sms#receive-and-reply-to-sms-messages) · [Twilio WhatsApp trial](https://www.twilio.com/docs/usage/trials/try-out-whatsapp#receive-and-reply-to-whatsapp-messages)
+For SMS, the sender must support custom two-way messaging. On the Twilio Free Units trial, both SMS and WhatsApp restrict outbound messages to Twilio templates and exclude inline TwiML replies. The trial can forward a real inbound text to the app and show a successful webhook while the handset receives no agent reply. [Twilio SMS trial](https://www.twilio.com/docs/usage/trials/try-out-sms#receive-and-reply-to-sms-messages) · [Twilio WhatsApp trial](https://www.twilio.com/docs/usage/trials/try-out-whatsapp#receive-and-reply-to-whatsapp-messages)
 
-On an upgraded account, use an active SMS-capable number. If the existing number is active there, start with it. In its messaging configuration, set **A message comes in** to **Webhook**, select **HTTP POST**, and save `https://api-production-7a272805.up.railway.app/webhooks/twilio`. For WhatsApp, configure the same incoming webhook on the WhatsApp-enabled sender or supported development Sandbox and start the conversation from the handset. After sending `Hello`, check the inbound entry and the matching outbound reply in **Monitor → Logs → Messaging**. A failed or undelivered reply has delivery details that can identify the next fix. [Twilio Messaging Logs](https://www.twilio.com/docs/messaging/features/messaging-logs) · [WhatsApp Sandbox](https://www.twilio.com/docs/whatsapp/sandbox)
+On an upgraded account, use an active SMS-capable number. If the existing number is active there, start with it. In its messaging configuration, set **A message comes in** to **Webhook**, select **HTTP POST**, and save `https://<your-app>.azurewebsites.net/webhooks/twilio`. For WhatsApp, configure the same incoming webhook on the WhatsApp-enabled sender or supported development Sandbox and start the conversation from the handset. After sending `Hello`, check the inbound entry and the matching outbound reply in **Monitor → Logs → Messaging**. A failed or undelivered reply has delivery details that can identify the next fix. [Twilio Messaging Logs](https://www.twilio.com/docs/messaging/features/messaging-logs) · [WhatsApp Sandbox](https://www.twilio.com/docs/whatsapp/sandbox)
 
 ### Local development
 
@@ -260,9 +262,10 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | --- | --- |
 | `DATABASE_URL` | Postgres URL (`postgres://` and `postgresql://` auto-normalize to `postgresql+psycopg://`). |
 | `DEFAULT_TENANT_ID` | Defaults to `angad-ai-services`. |
-| `PUBLIC_BASE_URL` | External HTTPS origin (e.g., `https://${{RAILWAY_PUBLIC_DOMAIN}}`) for the intake form and template links & Twilio signature rebuild. |
-| `MOCK_LLM` / `LLM_PROVIDER` | `true` for offline deterministic mode; `false` with `openai` or `gemini` API keys. |
-| `VERIFY_TWILIO_SIGNATURE` | Set `true` in production with `TWILIO_AUTH_TOKEN`. |
+| `PUBLIC_BASE_URL` | External HTTPS origin (e.g., `https://<your-app>.azurewebsites.net`) for the intake form and template links & Twilio signature rebuild. |
+| `MOCK_LLM` / `LLM_PROVIDER` | `true` for offline deterministic mode; `false` with `openai`, `azure_openai` or `gemini`. |
+| `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_VERSION` | Azure OpenAI resource (`https://<resource>.openai.azure.com`), its key, and the API version (default `2024-10-21`). With `azure_openai`, `OPENAI_MODEL` / `PROPOSAL_MODEL` / `PROPOSAL_CRITIC_MODEL` are deployment names. |
+| `VERIFY_TWILIO_SIGNATURE` | On by default: unsigned Twilio requests are rejected, and with no `TWILIO_AUTH_TOKEN` the Twilio webhook rejects everything. Set `false` only to test the Twilio webhook locally. |
 | `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` | Meta Cloud API credentials for sending WhatsApp replies via `graph.facebook.com/{WHATSAPP_GRAPH_API_VERSION}`. |
 | `WHATSAPP_VERIFY_TOKEN` / `WHATSAPP_APP_SECRET` | Webhook verification handshake and `X-Hub-Signature-256` validation. All four Meta values are required, or `/webhooks/whatsapp` returns `503`. |
 | `WHATSAPP_DISPLAY_NUMBER` | Optional E.164 test number; adds a WhatsApp button to `/chat`. |
@@ -281,7 +284,7 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 
 ### Database migrations and background jobs
 
-The app applies [Alembic](https://alembic.sqlalchemy.org/) migrations from `app/migrations/` on startup, so Railway needs no separate migrate step. A database created before Alembic (the live Railway one) is detected, brought up to the `0001` baseline, stamped, and then upgraded. To add a migration after changing `app/db.py`:
+The app applies [Alembic](https://alembic.sqlalchemy.org/) migrations from `app/migrations/` on startup, so deploys need no separate migrate step. A database created before Alembic is detected, brought up to the `0001` baseline, stamped, and then upgraded. To add a migration after changing `app/db.py`:
 
 ```bash
 DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic upgrade head
@@ -289,6 +292,32 @@ DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic revision --autogenerate -m
 ```
 
 Slow work (reading WhatsApp files, drafting and revising proposals, owner emails) runs as rows in the `jobs` table, handled by a worker thread started with the app (`app/worker.py`). Failed jobs retry after 1, 3 and 9 minutes. A job past its deadline runs its fallback instead, and a job interrupted by a restart is picked up again after 5 minutes. The worker also runs the follow-up check every `FOLLOWUP_SWEEP_MINUTES`.
+
+### Deploying to Azure
+
+Production runs on the Azure for Students subscription: everything is paid from its credit, and no card is on file, so nothing can be charged. When the credit or the 12 months run out, the resources stop until the subscription is upgraded to pay-as-you-go.
+
+| Piece | Azure service | Approx. monthly cost (from credit) |
+| --- | --- | --- |
+| App (Docker image, Always On so the job worker never sleeps) | App Service, Linux B1, Canada Central | ~$13 |
+| Database | PostgreSQL Flexible Server, Burstable B1ms, 32 GB, Canada Central | ~$13-16 (may be free for 12 months) |
+| AI | Azure OpenAI: `gpt-4o-mini` (chat) and `gpt-4o` (proposals) | pay per use |
+
+**One-time setup** (about 15 minutes):
+1. Merge to `main` once so GitHub Actions builds the first image (`ghcr.io/sodhi-007/relayquote-sms-agent:<commit>`). The deploy step is skipped until Azure exists.
+2. Make the image public: GitHub → your profile → **Packages** → `relayquote-sms-agent` → **Package settings** → **Change visibility** → Public. It contains only the code that is already public; no secrets.
+3. In your own Terminal (not through an assistant, because it shows two secrets once), run:
+   ```bash
+   az login
+   bash scripts/azure_setup.sh
+   ```
+   It creates the resource group `angad-ai`, the database, Azure OpenAI with both model deployments, the App Service and all app settings. It generates every password and key itself, asks for the alert email and Gmail App Password, and connects GitHub deploys (publish profile secret plus `AZURE_WEBAPP_NAME` / `AZURE_WEBAPP_URL` variables). Re-running it keeps existing resources and secrets.
+4. Open `https://<your-app>.azurewebsites.net/health` (the first start takes a few minutes). Then turn on the real AI:
+   `az webapp config appsettings set -g angad-ai -n <your-app> --settings MOCK_LLM=false`
+
+**After that, every merge to `main` deploys itself**: tests and evals run, the image is built and pushed, App Service switches to it, and the health check must pass. Database migrations run on startup.
+
+Useful commands: `az webapp log tail -g angad-ai -n <your-app>` (live logs), `az webapp restart -g angad-ai -n <your-app>`, and the app settings under **App Service → Settings → Environment variables** in the portal. If a model deployment fails for quota reasons, re-run with another region, e.g. `AI_LOCATION=eastus bash scripts/azure_setup.sh`.
 
 ### Docker Build
 ```bash

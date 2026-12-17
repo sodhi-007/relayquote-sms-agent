@@ -130,11 +130,53 @@ Return JSON {"weak_answers": [{"request_id": "R1", "problem": "one sentence"}]},
 # ---------------------------------------------------------------------------
 
 
+OPENAI_COMPATIBLE = frozenset({"openai", "azure_openai"})
+
+
 class LLMClient:
-    """Structured JSON client supporting OpenAI, Gemini, and deterministic MOCK_LLM."""
+    """Structured JSON client supporting OpenAI, Azure OpenAI, Gemini, and deterministic MOCK_LLM."""
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
+
+    def _openai_route(self, model: Optional[str]) -> tuple[str, dict[str, str], str]:
+        """URL, headers and model (or Azure deployment) name for an OpenAI-style chat call."""
+        cfg = self.settings
+        name = model or cfg.openai_model
+        if cfg.llm_provider.strip().lower() == "azure_openai":
+            endpoint = cfg.azure_openai_endpoint.strip().rstrip("/")
+            if not endpoint or not cfg.azure_openai_api_key:
+                raise RuntimeError(
+                    "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY are required when "
+                    "MOCK_LLM=false and LLM_PROVIDER=azure_openai."
+                )
+            url = (
+                f"{endpoint}/openai/deployments/{name}/chat/completions"
+                f"?api-version={cfg.azure_openai_api_version.strip()}"
+            )
+            return url, {"api-key": cfg.azure_openai_api_key, "Content-Type": "application/json"}, name
+        if not cfg.openai_api_key:
+            raise RuntimeError("OPENAI_API_KEY is required when MOCK_LLM=false and LLM_PROVIDER=openai.")
+        headers = {"Authorization": f"Bearer {cfg.openai_api_key}", "Content-Type": "application/json"}
+        return "https://api.openai.com/v1/chat/completions", headers, name
+
+    @staticmethod
+    def _post_chat(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> str:
+        """POST a chat completion and return the message text.
+
+        Reasoning models (o-series, GPT-5) reject a custom temperature: retry once without it.
+        """
+        client = get_http_client()
+        resp = client.post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code == 400 and "temperature" in resp.text and "temperature" in payload:
+            payload = {k: v for k, v in payload.items() if k != "temperature"}
+            resp = client.post(url, headers=headers, json=payload, timeout=timeout)
+        resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"]["content"]
+        if not content:
+            # e.g. Azure's content filter: treated like any other AI failure (retried, then fallback)
+            raise ValueError("The AI returned an empty message.")
+        return content
 
     def _call_structured(
         self,
@@ -150,13 +192,10 @@ class LLMClient:
         user_json = json.dumps(user_payload, ensure_ascii=False)
         client = get_http_client()
 
-        if provider == "openai":
-            if not self.settings.openai_api_key:
-                raise RuntimeError(
-                    "OPENAI_API_KEY is required when MOCK_LLM=false and LLM_PROVIDER=openai."
-                )
+        if provider in OPENAI_COMPATIBLE:
+            url, headers, model_name = self._openai_route(model)
             payload = {
-                "model": model or self.settings.openai_model,
+                "model": model_name,
                 "temperature": 0,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -170,17 +209,7 @@ class LLMClient:
                     },
                 },
             }
-            resp = client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.settings.openai_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-                timeout=timeout or 20.0,
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
+            content = self._post_chat(url, headers, payload, timeout or 20.0)
             return schema_cls.model_validate_json(content)
 
         if provider == "gemini":
@@ -314,19 +343,21 @@ class LLMClient:
 
         client = get_http_client()
         provider = self.settings.llm_provider.strip().lower()
-        if provider == "openai" and self.settings.openai_api_key:
-            resp = client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
-                json={
-                    "model": self.settings.openai_model,
+        has_key = self.settings.azure_openai_api_key if provider == "azure_openai" else self.settings.openai_api_key
+        if provider in OPENAI_COMPATIBLE and has_key:
+            url, headers, model_name = self._openai_route(None)
+            content = self._post_chat(
+                url,
+                headers,
+                {
+                    "model": model_name,
                     "temperature": 0,
                     "response_format": {"type": "json_object"},
                     "messages": [{"role": "user", "content": judge_prompt}],
                 },
+                30.0,
             )
-            resp.raise_for_status()
-            parsed = json.loads(resp.json()["choices"][0]["message"]["content"])
+            parsed = json.loads(content)
             return {
                 "enabled": True,
                 "passed": bool(parsed.get("passed", False)),

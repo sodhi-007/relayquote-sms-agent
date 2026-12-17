@@ -33,16 +33,23 @@ class Settings(BaseSettings):
     background_url: str = "https://angadai.example.com/about"
 
     mock_llm: bool = True
-    llm_provider: str = "openai"  # "openai" | "gemini"
+    llm_provider: str = "openai"  # "openai" | "azure_openai" | "gemini"
     openai_api_key: str = ""
+    # With LLM_PROVIDER=azure_openai, OPENAI_MODEL / PROPOSAL_MODEL / PROPOSAL_CRITIC_MODEL are the
+    # names of your Azure deployments.
     openai_model: str = "gpt-4o-mini"
+    azure_openai_endpoint: str = ""  # https://<resource>.openai.azure.com
+    azure_openai_api_key: str = ""
+    azure_openai_api_version: str = "2024-10-21"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
 
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
+    # On by default: with no TWILIO_AUTH_TOKEN every Twilio request is then rejected, so an unused
+    # Twilio webhook can never be used to inject fake messages. Set false only for local testing.
     verify_twilio_signature: bool = Field(
-        default=False,
+        default=True,
         validation_alias=AliasChoices("VERIFY_TWILIO_SIGNATURE", "TWILIO_VERIFY_SIGNATURE"),
     )
 
