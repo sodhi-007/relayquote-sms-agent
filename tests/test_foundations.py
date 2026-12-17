@@ -77,6 +77,9 @@ def test_pre_alembic_database_is_stamped_then_upgraded(tmp_path: Path) -> None:
     legacy_tables = [t for name, t in Base.metadata.tables.items() if name in baseline]
     Base.metadata.create_all(legacy_engine, tables=legacy_tables)
     with legacy_engine.begin() as conn:
+        # Columns added by later migrations did not exist in the live database yet.
+        for column in ("waiting_since", "followup_count"):
+            conn.execute(text(f"ALTER TABLE conversations DROP COLUMN {column}"))
         conn.execute(text("INSERT INTO conversations (id, tenant_id, phone_hash, phone_masked, consent_status, "
                           "workflow_step, collected_fields, created_at, updated_at) VALUES "
                           "('0123456789abcdef0123456789abcdef', 't', 'h', '***', 'OPTED_IN', 'CLASSIFYING', '{}', "

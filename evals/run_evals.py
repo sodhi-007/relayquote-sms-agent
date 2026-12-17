@@ -322,15 +322,14 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
                 with get_session_factory()() as db:
                     conv = db.get(Conversation, uuid.UUID(conversation_id))
                     assert conv is not None
-                    conv.updated_at = utcnow() - timedelta(hours=float(step["hours"]))
+                    aged = utcnow() - timedelta(hours=float(step["hours"]))
+                    conv.updated_at = aged
+                    conv.waiting_since = aged  # follow-ups count silence from here
                     db.commit()
                 step_replies.append("")
 
             elif action == "followups":
-                resp = client.post(
-                    "/jobs/followups",
-                    json={"idle_hours": step.get("idle_hours", 24), "tenant_id": tenant_id},
-                )
+                resp = client.post("/jobs/followups", json={"tenant_id": tenant_id})
                 if resp.status_code != 200:
                     failures.append(f"Step {idx}: /jobs/followups HTTP {resp.status_code}")
                 else:
@@ -338,6 +337,17 @@ def run_case(client: TestClient, case: dict[str, Any], judge_client: LLMClient) 
                     ids = [item["conversation_id"] for item in fdata["nudges"]]
                     if step.get("expect_included") and conversation_id not in ids:
                         failures.append(f"Step {idx}: expected conversation in followups, got {ids}")
+                    if step.get("expect_included") is False and conversation_id in ids:
+                        failures.append(f"Step {idx}: expected no follow-up for this conversation")
+                    mine = [i for i in fdata["nudges"] if i["conversation_id"] == conversation_id]
+                    if "expect_action" in step:
+                        got = mine[0]["action"] if mine else None
+                        if got != step["expect_action"]:
+                            failures.append(f"Step {idx}: expected follow-up {step['expect_action']!r}, got {got!r}")
+                    if "expect_text_contains" in step:
+                        text = mine[0]["nudge_text"] if mine else ""
+                        if step["expect_text_contains"].lower() not in text.lower():
+                            failures.append(f"Step {idx}: expected follow-up to contain {step['expect_text_contains']!r}, got {text!r}")
                     for item in fdata["nudges"]:
                         _check_sms_limits(item["nudge_text"], idx, failures)
                 step_replies.append("")

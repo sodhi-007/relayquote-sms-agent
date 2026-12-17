@@ -15,6 +15,7 @@ Failure policy:
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -197,6 +198,30 @@ def run_pending_jobs(limit: int = 100, now: Optional[datetime] = None) -> int:
 
 _stop_event = threading.Event()
 _thread: Optional[threading.Thread] = None
+# Periodic tasks run by the worker thread: name -> [every_seconds, task, last run (monotonic)].
+_PERIODIC: dict[str, list[Any]] = {}
+
+
+def register_periodic(name: str, every_seconds: float, task: Callable[[], Any]) -> None:
+    """Run ``task`` from the worker thread every ``every_seconds`` (first run on the first loop)."""
+    if every_seconds > 0:
+        _PERIODIC[name] = [every_seconds, task, None]
+
+
+def run_due_periodic(now: Optional[float] = None) -> list[str]:
+    ran: list[str] = []
+    clock = time.monotonic() if now is None else now
+    for name, entry in _PERIODIC.items():
+        every, task, last = entry
+        if last is not None and clock - last < every:
+            continue
+        entry[2] = clock
+        try:
+            task()
+            ran.append(name)
+        except Exception as exc:  # one failing task must not stop the worker
+            logger.error("periodic_task_error", extra={"event": "periodic_task_error", "detail": f"{name}: {_error_text(exc)}"})
+    return ran
 
 
 def _loop(poll_seconds: float) -> None:
@@ -205,6 +230,7 @@ def _loop(poll_seconds: float) -> None:
             run_pending_jobs()
         except Exception as exc:  # database blip: log and keep polling
             logger.error("worker_loop_error", extra={"event": "worker_loop_error", "detail": _error_text(exc)})
+        run_due_periodic()
         _stop_event.wait(poll_seconds)
 
 

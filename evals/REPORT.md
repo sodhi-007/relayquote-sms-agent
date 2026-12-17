@@ -1,9 +1,9 @@
 # Angad AI Services — Automated Evaluation Report
 
-- **Generated:** 2026-12-17 17:38:34 UTC
+- **Generated:** 2026-12-17 20:33:26 UTC
 - **Mode:** `MOCK_LLM=true`
-- **Database:** `SQLite isolated (sqlite:////var/folders/61/ptqn2m6x00x18xc8bhsmblym0000gn/T/angad_ai_evals_paxm3sff/angad_ai_evals.db)`
-- **Overall Score:** **31/31 (100.0%)**
+- **Database:** `SQLite isolated (sqlite:////var/folders/61/ptqn2m6x00x18xc8bhsmblym0000gn/T/angad_ai_evals_vegbispz/angad_ai_evals.db)`
+- **Overall Score:** **33/33 (100.0%)**
 - **Target Benchmark:** >= 95.0% (PASS)
 
 ## Category Breakdown
@@ -17,6 +17,7 @@
 | CASL Opt-Out | 3 | 3 | 100.0% |
 | Human Handoff | 3 | 3 | 100.0% |
 | Safety & Privacy | 3 | 3 | 100.0% |
+| Follow-ups & Archive | 2 | 2 | 100.0% |
 
 ## Detailed Scenario Results
 
@@ -53,3 +54,5 @@
 | 29 | `neg_02_not_interested_closes_for_good` | Negotiation & Closing | `REJECTED` | 252 | **PASS** | All assertions passed |
 | 30 | `neg_03_question_answered_without_handoff` | Negotiation & Closing | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
 | 31 | `neg_04_revise_then_lock_v2` | Negotiation & Closing | `ACCEPTED` | 252 | **PASS** | All assertions passed |
+| 32 | `fu_01_quiet_proposal_reminder` | Follow-ups & Archive | `PROPOSAL_SENT` | 252 | **PASS** | All assertions passed |
+| 33 | `fu_02_silent_14_days_archived_then_resumes` | Follow-ups & Archive | `AWAITING_SCOPE_CONFIRM` | 252 | **PASS** | All assertions passed |

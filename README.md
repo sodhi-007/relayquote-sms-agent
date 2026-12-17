@@ -4,7 +4,7 @@ A backend-first **AI-consulting client onboarding agent** built with **FastAPI**
 
 A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a link to a short intake form plus a downloadable Excel template. They send their business details back by form, by returning the filled template (or any `.xlsx`, `.docx`, `.pdf`, `.csv` or `.txt`) on WhatsApp, or by typing them in chat. The agent asks only for what's missing, then promises a tailored proposal **within 30 minutes**. A background proposal agent works out the use cases, answers every specific thing the client asked for (R1, R2, ...), has code calculate the prices, and sends the proposal as a PDF on WhatsApp with **Accept / Request changes / Not interested** buttons. The client can then ask questions or request changes (each change produces a new version of the proposal), accept it, or walk away. Angad is only pulled in once the client confirms the Phase 1 scope, if the agent fails, or if the client asks for him.
 
-**Build status:** Phases 0 (foundations), 1 (intake), 2 (automatic proposal) and 3 (negotiation, scope lock, rejection) are done. Phase 4 (follow-ups, go-live hardening) is next; see the [Roadmap](#roadmap).
+**Build status:** Phases 0-4 are built: foundations, intake, automatic proposal, negotiation (scope lock, rejection), and follow-ups with archiving and an admin view. Going live needs the owner items listed under the [Roadmap](#roadmap).
 
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
 - **Live Railway API:** https://api-production-7a272805.up.railway.app
@@ -33,13 +33,18 @@ stateDiagram-v2
     PROPOSAL_SENT --> AWAITING_SCOPE_CONFIRM: Accept -> Phase 1 deliverables + "reply CONFIRM"
     AWAITING_SCOPE_CONFIRM --> ACCEPTED: CONFIRM -> version locked (hash, message ID, time), Angad emailed
     AWAITING_SCOPE_CONFIRM --> REVISING: Change request
+    AWAITING_SCOPE_CONFIRM --> PROPOSAL_SENT: "Request changes" tap (asks what to change) or a question
     PROPOSAL_SENT --> REJECTED: Not interested + one-tap "Yes, close it"
     REJECTED --> AWAITING_INTAKE: Client says hi again -> fresh intake
     AWAITING_INTAKE --> HANDED_OFF: Asks for Angad / human, or frustrated
     DRAFTING --> HANDED_OFF: Asks for Angad / human, or frustrated
+    AWAITING_INTAKE --> ARCHIVED: 14 silent days (reminders at 48 h and 5 days)
+    PROPOSAL_SENT --> ARCHIVED: 14 silent days (reminders at 48 h and 5 days)
+    AWAITING_SCOPE_CONFIRM --> ARCHIVED: 14 silent days (reminders at 48 h and 5 days)
+    ARCHIVED --> PROPOSAL_SENT: Client writes again -> picks up where it was
 ```
 
-"Not interested" also closes the request from `AWAITING_INTAKE`, `DRAFTING`, `REVISING` and `AWAITING_SCOPE_CONFIRM`; closing cancels queued jobs, so a proposal still being drafted is never sent.
+"Not interested" also closes the request from `AWAITING_INTAKE`, `DRAFTING`, `REVISING` and `AWAITING_SCOPE_CONFIRM`; closing cancels queued jobs, so a proposal still being drafted is never sent. Asking for Angad (or sounding frustrated) hands off from any active step, not only the two drawn. `STOP` opts out from any step.
 
 ### The proposal agent (`app/proposal_agent.py`)
 
@@ -68,6 +73,26 @@ Buttons and exact words (Accept, Request changes, Not interested, CONFIRM) are h
 - **Accept.** The client sees the Phase 1 deliverables and replies `CONFIRM`. That stores an `acceptances` row for the exact version (its content hash, the confirming message ID and the time), moves to `ACCEPTED` and emails Angad to kick off and send the contract. If the proposal changed after the offer, the scope is offered again; a hash mismatch is never locked.
 - **Not interested.** One tap to confirm, then `REJECTED`: queued jobs are cancelled, the proposal is marked rejected, and `can_send()` in `app/rules.py` (the single check every automatic message passes through) blocks anything further. Messaging "hi" later starts a fresh intake.
 
+### Follow-ups and archive (`app/followups.py`)
+
+While the agent waits on the client (`AWAITING_INTAKE`, `PROPOSAL_SENT`, `AWAITING_SCOPE_CONFIRM`), silence is counted from when it became their turn: their last message, form or file, or the latest proposal.
+
+| Quiet for | What happens |
+| --- | --- |
+| 48 hours | Reminder 1: the intake link, the proposal link with Accept / Request changes / Not interested, or "reply CONFIRM" |
+| 5 days | Reminder 2, marked as the last check-in (never within 24 hours of reminder 1) |
+| 14 days | `ARCHIVED` with no message; `can_send()` blocks everything. If the client writes again, the conversation picks up where it was (an archived proposal can still be accepted). |
+
+- Any message from the client resets the clock and the count. Opted-out, closed, handed-off and accepted conversations are never reminded.
+- The worker thread runs the check every hour (`FOLLOWUP_SWEEP_MINUTES`), so no separate cron service is needed. `POST /jobs/followups` runs it on demand (`{"dry_run": true}` only reports what is due). Each action is claimed with a conditional database update, so two runs at once never send twice.
+- WhatsApp allows free text only within 24 hours of the client's last message, so reminders go out as the approved template named in `WHATSAPP_REMINDER_TEMPLATE`. Without one, WhatsApp reminders are skipped and logged (archiving still happens). SMS reminders need no template, and the web chat shows them in its history.
+
+### Admin view and timing
+
+- `GET /admin/proposals` lists the latest 200 proposals: version, status, business, masked phone, conversation step, requests, Phase 1 price, running costs, **minutes from intake to proposal**, when the scope was locked, and a link. Tiles on top count conversations by step and show the median time to the first proposal and how many missed 30 minutes. Add `?format=json` for the same data.
+- The browser asks for a password: any user name, with `ADMIN_API_KEY` as the password. While `ADMIN_API_KEY` is empty the page does not exist (404).
+- Every proposal stores `minutes_to_send` in its audit trail, and a proposal sent after 30 minutes logs a `proposal_late` warning.
+
 ---
 
 ## Roadmap
@@ -82,15 +107,15 @@ The target: a prospect messages in, sends their details, and gets a proposal wit
 | **1. Intake** | Web form, Excel template or file on WhatsApp, or chat; AI extraction into `IntakeRecord` with numbered specific requests; missing-field prompts | Done |
 | **2. Automatic proposal** | Proposal agent (A-G above), code-only pricing with Discovery items, versioned proposals, web page + PDF, WhatsApp document + buttons, retries and 25-minute fallback to Angad | Done |
 | **3. Negotiation & closing** | Change requests produce a revised proposal (v2, v3, ...) through the same pipeline. **Accept** shows the Phase 1 deliverables and asks the client to reply `CONFIRM`, which locks that version (hash, message ID, time) and emails Angad. **Not interested** (confirmed with one tap) moves to `REJECTED`, and a single `can_send()` check blocks every later message. Questions about the proposal are answered automatically | Done |
-| **4. Follow-ups & hardening** | Reminders to silent leads at 48 h and 5 days (a Meta `intake_reminder` template outside the 24-hour window), archive after 14 days, hourly Railway cron on `/jobs/followups`, read-only `/admin/proposals`, a live-AI eval run, proposal-time tracking against the 30-minute target | Next |
-
-Phase 4 adds the last state: `-> ARCHIVED` after 14 silent days (also blocked by `can_send()`).
+| **4. Follow-ups & hardening** | Reminders to quiet clients at 48 h and 5 days (a Meta template outside the 24-hour window), silent archive after 14 days, an hourly check inside the worker (plus `POST /jobs/followups`), read-only `/admin/proposals`, and proposal timing against the 30-minute promise | Done (the live-AI eval run waits for the OpenAI key) |
 
 **Needed from the owner before go-live:**
 - an OpenAI API key, plus a stronger `PROPOSAL_MODEL`;
 - a Meta WhatsApp app with its 4 secrets on Railway;
+- a Meta utility template for reminders (one body variable, for example "Hi from Angad AI Services. {{1}} Reply STOP to opt out.") approved and named in `WHATSAPP_REMINDER_TEMPLATE`;
 - the `SMTP_*` settings and `OWNER_EMAIL`;
-- `PORTFOLIO_URL`.
+- `PORTFOLIO_URL`, `JOBS_API_KEY` and `ADMIN_API_KEY`;
+- then a live-AI eval run: `MOCK_LLM=false python evals/run_evals.py`.
 
 The current defaults are a $750 Discovery item, a normal build price range of $1,500-$25,000, and organization pricing above 10 people; they can be changed in `knowledge_base/tech_stack_pricing.yaml`.
 
@@ -109,7 +134,7 @@ The current defaults are a $750 Discovery item, a normal build price range of $1
   - Files are read with openpyxl, python-docx and pypdf, then the LLM extracts an `IntakeRecord`. Required fields are checked in code: business description, workflows, pain points, team size and tools.
   - Each submission is stored in `intake_documents` with its source, SHA-256 and extracted text. Newer answers fill gaps without erasing earlier ones.
   - Replying `DONE`, `STATUS` or `NEXT` repeats the latest prompt without changing state (useful after a missed delivery).
-- **Background jobs (`app/worker.py`, `app/proposal_agent.py`):** file reading and proposal drafting run outside the webhook, with retries and a deadline fallback that hands the client to Angad.
+- **Background jobs (`app/worker.py`, `app/proposal_agent.py`):** file reading and proposal drafting run outside the webhook, with retries and a deadline fallback that hands the client to Angad. The same thread runs periodic tasks such as the follow-up check.
 - **Proposals (`app/proposal_service.py`, `app/web_forms.py`):** `GET /proposal/{token}` (web page) and `GET /proposal/{token}.pdf`. Links are unguessable tokens marked `noindex`; unsent or discarded proposals return 404. Older versions stay readable with a notice linking to the newest one; accepted and closed proposals say so.
 - **Negotiation (`app/negotiation.py`):** questions, revisions, scope confirmation and closing, as described above. WhatsApp shows the next options as reply buttons (Accept / Request changes / Not interested, CONFIRM, Yes, close it / No, keep it open).
 - **Web chat (`/chat`, `POST /dev/chat-history`):** a browser stand-in for WhatsApp. It restores the conversation after a reload and, while it waits for the client's details or the proposal, checks every 5 seconds, so the form confirmation, the proposal and each revision appear without typing. The agent's reply buttons appear as chips. Chat IDs are 32 random digits, and only simulated conversations can be read.
@@ -131,7 +156,7 @@ relayquote-sms-agent/
 ├── app/
 │   ├── config.py                  # pydantic-settings + DATABASE_URL normalization
 │   ├── db.py                      # Multi-tenant SQLAlchemy 2.0 models; runs Alembic on startup
-│   ├── migrations/                # Alembic migrations (0001 baseline, 0002 jobs, 0003 intake_documents, 0004 proposals, 0005 versions + acceptances)
+│   ├── migrations/                # Alembic migrations (0001 baseline, 0002 jobs, 0003 intake_documents, 0004 proposals, 0005 versions + acceptances, 0006 follow-ups)
 │   ├── schemas.py                 # Pydantic v2 contracts: IntakeRecord, forms, LLM outputs, pricing & APIs
 │   ├── rules.py                   # Phone norm/hash/mask/Fernet, PII logger, 160/320 SMS, handoff rules
 │   ├── llm_client.py              # Pooled httpx.Client + OpenAI / Gemini / MOCK_LLM=true
@@ -143,6 +168,8 @@ relayquote-sms-agent/
 │   ├── intake_jobs.py             # Background job: download a WhatsApp file, read it, extract intake
 │   ├── proposal_agent.py          # draft_proposal / revise_proposal jobs: the A-G pipeline and deadline fallback
 │   ├── negotiation.py             # Replies to a proposal: questions, revisions, Accept -> CONFIRM lock, closing
+│   ├── followups.py               # Reminders to quiet clients, silent archive after 14 days
+│   ├── admin.py                   # Read-only /admin/proposals (HTTP Basic, ADMIN_API_KEY)
 │   ├── proposal_checks.py         # Code checks every AI draft must pass
 │   ├── proposal_service.py        # Proposal versions, web page / PDF rendering, WhatsApp delivery
 │   ├── proposal_mock.py           # Offline stand-ins for the proposal AI steps (MOCK_LLM=true)
@@ -160,11 +187,12 @@ relayquote-sms-agent/
 │   ├── test_intake.py             # Document reading, required fields, merging, mock extractor
 │   ├── test_proposal.py           # Proposal checks, pricing, repair/critic rounds, retries, deadline, send guard
 │   ├── test_foundations.py        # Migrations, job worker, owner email, endpoint keys, chat-history access
+│   ├── test_followups.py          # Reminder schedule, archive & resume, WhatsApp 24 h window/template, admin page, timing
 │   ├── test_negotiation.py        # Revisions, version limit, questions, scope lock, closing & reopening, kill switch
 │   ├── test_prompt_replay.py      # DONE replays the current prompt without advancing state
 │   └── test_whatsapp_cloud.py     # Meta handshake, signatures, dedup, files & images, STOP, follow-ups
 ├── evals/
-│   ├── cases.json                 # 31 automated end-to-end scenarios
+│   ├── cases.json                 # 33 automated end-to-end scenarios
 │   ├── run_evals.py               # Deterministic + optional LLM-as-a-judge runner
 │   └── REPORT.md                  # Auto-generated scorecard
 ├── Dockerfile                     # python:3.12-slim container (no railway.json / railway.toml)
@@ -216,7 +244,7 @@ cp .env.example .env
 # 3. Run unit & integration tests (offline MOCK_LLM=true)
 MOCK_LLM=true pytest -v
 
-# 4. Run 31-case evaluation harness -> writes evals/REPORT.md
+# 4. Run 33-case evaluation harness -> writes evals/REPORT.md
 MOCK_LLM=true python evals/run_evals.py
 
 # 5. Start API server & test interactively via CLI
@@ -243,7 +271,10 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | `JOBS_API_KEY` | Required as `X-Api-Key` on `/jobs/*` when set. Set it in production. |
 | `DEMO_CHAT_ENABLED` / `DEV_API_KEY` | `/dev/simulate` and `/dev/chat-history` are open while the demo chat is enabled (default). Set `DEMO_CHAT_ENABLED=false` to require `DEV_API_KEY`. |
 | `WORKER_ENABLED` / `WORKER_POLL_SECONDS` | Background job worker thread inside the app (default on, polls every 5 s). |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` / `OWNER_EMAIL` | Email to Angad on handoffs, including proposal fallbacks with the client's intake summary. Off until `SMTP_HOST` and `OWNER_EMAIL` are set. |
+| `FOLLOWUP_FIRST_HOURS` / `FOLLOWUP_SECOND_HOURS` / `ARCHIVE_AFTER_HOURS` / `FOLLOWUP_SWEEP_MINUTES` | Reminder schedule (48 h, 120 h), silent archive (336 h = 14 days) and how often the worker checks (60 min; 0 = only `POST /jobs/followups`). |
+| `WHATSAPP_REMINDER_TEMPLATE` / `WHATSAPP_TEMPLATE_LANGUAGE` | Approved Meta utility template for reminders outside the 24-hour window (one body variable). Empty = WhatsApp reminders are skipped. |
+| `ADMIN_API_KEY` | Password for `/admin/proposals` (any user name). The page returns 404 while empty. |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` / `OWNER_EMAIL` | Email to Angad on handoffs (including proposal fallbacks with the client's intake summary), forwarded client questions and accepted scopes. Off until `SMTP_HOST` and `OWNER_EMAIL` are set. |
 | `PORTFOLIO_URL` / `PROPOSAL_DEADLINE_MIN` | Portfolio link in proposals (left out when empty); minutes before falling back to Angad (default 25). |
 | `PROPOSAL_MODEL` / `PROPOSAL_CRITIC_MODEL` | Model that writes proposals (a stronger one than the chat model is recommended) and the critic model. Empty = `OPENAI_MODEL` / `GEMINI_MODEL`. |
 | `PROPOSAL_LLM_TIMEOUT_SECONDS` | Time limit for one proposal-writing AI call (default 120). |
@@ -257,7 +288,7 @@ DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic upgrade head
 DATABASE_URL=sqlite:///./scratch.db .venv/bin/alembic revision --autogenerate -m "describe change"
 ```
 
-Slow work (reading WhatsApp files, drafting and revising proposals, owner emails) runs as rows in the `jobs` table, handled by a worker thread started with the app (`app/worker.py`). Failed jobs retry after 1, 3 and 9 minutes. A job past its deadline runs its fallback instead, and a job interrupted by a restart is picked up again after 5 minutes.
+Slow work (reading WhatsApp files, drafting and revising proposals, owner emails) runs as rows in the `jobs` table, handled by a worker thread started with the app (`app/worker.py`). Failed jobs retry after 1, 3 and 9 minutes. A job past its deadline runs its fallback instead, and a job interrupted by a restart is picked up again after 5 minutes. The worker also runs the follow-up check every `FOLLOWUP_SWEEP_MINUTES`.
 
 ### Docker Build
 ```bash

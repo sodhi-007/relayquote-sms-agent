@@ -569,7 +569,7 @@
   {
     "id": "wh_03_idle_followup_and_resume",
     "category": "Webhooks & Async",
-    "description": "Idle AWAITING_INTAKE conversation aged 36h receives a /jobs/followups nudge with the intake link.",
+    "description": "Idle AWAITING_INTAKE conversation quiet for 50h gets the first reminder with the intake link (first reminder is due at 48h).",
     "phone": "+14165553003",
     "steps": [
       {
@@ -578,12 +578,13 @@
       },
       {
         "action": "age_conversation",
-        "hours": 36
+        "hours": 50
       },
       {
         "action": "followups",
-        "idle_hours": 24,
-        "expect_included": true
+        "expect_included": true,
+        "expect_action": "reminder_1",
+        "expect_text_contains": "/intake/"
       }
     ],
     "assertions": {
@@ -997,6 +998,101 @@
         "version": 2
       },
       "accepted_version": 2
+    }
+  },
+  {
+    "id": "fu_01_quiet_proposal_reminder",
+    "category": "Follow-ups & Archive",
+    "description": "A client quiet for 2 days after their proposal gets one reminder with the proposal link and the options; running the sweep again sends nothing more.",
+    "phone": "+14165552201",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "age_conversation",
+        "hours": 49
+      },
+      {
+        "action": "followups",
+        "expect_action": "reminder_1",
+        "expect_text_contains": "/proposal/"
+      },
+      {
+        "action": "followups",
+        "expect_included": false
+      }
+    ],
+    "assertions": {
+      "workflow_step": "PROPOSAL_SENT",
+      "proposal": {
+        "status": "SENT",
+        "requests": 2
+      }
+    }
+  },
+  {
+    "id": "fu_02_silent_14_days_archived_then_resumes",
+    "category": "Follow-ups & Archive",
+    "description": "14 silent days archive the conversation with no message; when the client writes again it picks up at the proposal and Accept works.",
+    "phone": "+14165552202",
+    "steps": [
+      {
+        "action": "simulate",
+        "body": "Hello"
+      },
+      {
+        "action": "submit_intake",
+        "payload": {
+          "business_name": "Northwind Bakery",
+          "business_description": "Two-location bakery and cafe in Ottawa with online pre-orders",
+          "workflows": "Taking custom cake orders over phone and email, weekly supplier ordering",
+          "pain_points": "Orders get lost in the inbox and staff retype them into a spreadsheet",
+          "team_size": 9,
+          "systems_used": "Gmail, Square, Google Sheets",
+          "monthly_volume": "About 600 orders a month",
+          "timeline": "6 weeks",
+          "specific_requests": "WhatsApp order-taking assistant\n- Daily order summary emailed to the manager"
+        }
+      },
+      {
+        "action": "run_jobs"
+      },
+      {
+        "action": "age_conversation",
+        "hours": 340
+      },
+      {
+        "action": "followups",
+        "expect_action": "archived"
+      },
+      {
+        "action": "simulate",
+        "body": "Accept",
+        "expect_llm_called": false
+      }
+    ],
+    "assertions": {
+      "workflow_step": "AWAITING_SCOPE_CONFIRM",
+      "reply_contains": "Reply CONFIRM"
     }
   }
 ]
