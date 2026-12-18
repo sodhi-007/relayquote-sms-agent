@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     jobs_api_key: str = ""
     dev_api_key: str = ""
     demo_chat_enabled: bool = True
+    # Public web chat: limits that protect the AI credit (0 = off) and the developer view
+    # (workflow step, consent, sample-details button) that clients should not see.
+    chat_messages_per_10min: int = 20
+    chat_new_chats_per_day: int = 30
+    chat_debug: bool = False
 
     # Background job worker (thread started with the app)
     worker_enabled: bool = True

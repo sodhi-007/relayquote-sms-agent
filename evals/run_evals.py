@@ -508,6 +508,8 @@ def write_report(results: list[dict[str, Any]], db_label: str, mock_llm: bool) -
 def main() -> int:
     # Jobs are run explicitly by the "run_jobs" action so results are deterministic.
     os.environ["WORKER_ENABLED"] = "false"
+    os.environ["CHAT_MESSAGES_PER_10MIN"] = "0"  # every case chats from the same test address
+    os.environ["CHAT_NEW_CHATS_PER_DAY"] = "0"
     os.environ.setdefault("VERIFY_TWILIO_SIGNATURE", "false")  # the eval cases post unsigned Twilio requests
     for key in ("SMTP_HOST", "OWNER_EMAIL", "JOBS_API_KEY", "DEV_API_KEY", "DEMO_CHAT_ENABLED"):
         os.environ.pop(key, None)

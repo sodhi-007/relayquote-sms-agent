@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from twilio.twiml.messaging_response import MessagingResponse
 
+from app.chat_limits import check_chat_limits
 from app.config import get_settings
 from app.db import get_db, init_db
 from app.followups import run_followup_sweep, scheduled_sweep
@@ -239,6 +240,7 @@ def dev_simulate(
     settings = get_settings()
     if not settings.demo_chat_enabled:
         _require_api_key(request, settings.dev_api_key)
+    check_chat_limits(request, payload.phone, settings)
     message_sid = payload.message_sid or f"SIM-{uuid.uuid4().hex}"
     return process_inbound_sms(
         db=db,

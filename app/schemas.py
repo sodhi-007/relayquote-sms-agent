@@ -278,7 +278,7 @@ class QuoteDetailResponse(BaseModel):
 
 class SimulateRequest(BaseModel):
     phone: str = Field(min_length=3, max_length=40)
-    body: str
+    body: str = Field(max_length=4000)  # one chat message; long documents go through the form
     message_sid: Optional[str] = Field(default=None, max_length=128)
     tenant_id: Optional[str] = Field(default=None, max_length=128)
 
