@@ -273,6 +273,8 @@ MOCK_LLM=true python scripts/chat_cli.py --in-process
 | `PHONE_HASH_SALT` / `PHONE_ENCRYPTION_KEY` | PIPEDA hashing salt and Fernet key for encrypted phone storage (never logged). |
 | `JOBS_API_KEY` | Required as `X-Api-Key` on `/jobs/*` when set. Set it in production. |
 | `DEMO_CHAT_ENABLED` / `DEV_API_KEY` | `/dev/simulate` and `/dev/chat-history` are open while the demo chat is enabled (default). Set `DEMO_CHAT_ENABLED=false` to require `DEV_API_KEY`. |
+| `CHAT_MESSAGES_PER_10MIN` / `CHAT_NEW_CHATS_PER_DAY` | Limits on the public chat that protect the AI credit: messages per visitor (IP) in 10 minutes (default 20) and new chats per day across the site (default 30). Over the limit = HTTP 429 and a polite message. `0` turns a limit off; requests with `DEV_API_KEY` skip both. Counts are in memory and reset on restart. |
+| `CHAT_DEBUG` | `true` shows the developer view of `/chat` (workflow step, consent, `llm=` per reply, sample-details button). Default `false`: clients see plain status labels and friendly errors. |
 | `WORKER_ENABLED` / `WORKER_POLL_SECONDS` | Background job worker thread inside the app (default on, polls every 5 s). |
 | `FOLLOWUP_FIRST_HOURS` / `FOLLOWUP_SECOND_HOURS` / `ARCHIVE_AFTER_HOURS` / `FOLLOWUP_SWEEP_MINUTES` | Reminder schedule (48 h, 120 h), silent archive (336 h = 14 days) and how often the worker checks (60 min; 0 = only `POST /jobs/followups`). |
 | `WHATSAPP_REMINDER_TEMPLATE` / `WHATSAPP_TEMPLATE_LANGUAGE` | Approved Meta utility template for reminders outside the 24-hour window (one body variable). Empty = WhatsApp reminders are skipped. |

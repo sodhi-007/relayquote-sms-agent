@@ -38,7 +38,8 @@ _CHAT_HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>Angad AI Services — Live Onboarding Agent</title>
+  <title>Angad AI Services — Your AI proposal in 30 minutes</title>
+  <meta name="description" content="Tell us about your business and get a tailored AI automation proposal within 30 minutes."/>
   <style>
     :root { color-scheme: light; }
     * { box-sizing: border-box; }
@@ -113,6 +114,11 @@ _CHAT_HTML = r"""<!doctype html>
       padding: 0 20px; font-weight: 600; font-size: 0.92rem; cursor: pointer;
     }
     form.composer button:disabled { opacity: 0.5; cursor: not-allowed; }
+    footer {
+      padding: 8px 14px 12px; background: #fff; font-size: 0.72rem; color: #64748b;
+      display: flex; flex-wrap: wrap; gap: 4px 14px; justify-content: center;
+    }
+    footer a { color: #2563eb; text-decoration: none; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -120,10 +126,10 @@ _CHAT_HTML = r"""<!doctype html>
     <header>
       <div>
         <h1>Angad AI Services</h1>
-        <div class="sub">Live client onboarding demo: intake, then a tailored AI proposal</div>
+        <div class="sub">Tell us about your business, get a tailored AI proposal within 30 minutes</div>
       </div>
       <div class="hdr-right">
-        <span id="stepBadge" class="badge">INITIAL_CONTACT</span>
+        <span id="stepBadge" class="badge">Getting started</span>
         <!--WHATSAPP_LINK-->
         <button id="resetBtn" class="reset-btn" type="button">New Chat</button>
       </div>
@@ -134,12 +140,30 @@ _CHAT_HTML = r"""<!doctype html>
     <div id="chips" class="chips"></div>
 
     <form id="composer" class="composer" autocomplete="off">
-      <input id="msgInput" type="text" placeholder="Type a message (start with Hello)..." required/>
+      <input id="msgInput" type="text" placeholder="Type your message..." maxlength="4000" required/>
       <button id="sendBtn" type="submit">Send</button>
     </form>
+    <footer>
+      <span>Automated assistant for Angad AI Services. Never share passwords or payment details here.</span>
+      <!--PORTFOLIO_LINK-->
+    </footer>
   </div>
 
   <script>
+    const DEBUG = /*CHAT_DEBUG*/false;
+    // What clients see instead of the internal workflow step.
+    const STEP_LABELS = {
+      INITIAL_CONTACT: "Getting started",
+      AWAITING_INTAKE: "Your details",
+      DRAFTING: "Preparing your proposal",
+      PROPOSAL_SENT: "Proposal ready",
+      REVISING: "Updating your proposal",
+      AWAITING_SCOPE_CONFIRM: "Confirm scope",
+      ACCEPTED: "Accepted",
+      REJECTED: "Closed",
+      ARCHIVED: "Closed",
+      HANDED_OFF: "With Angad",
+    };
     const messagesEl = document.getElementById("messages");
     const chipsEl = document.getElementById("chips");
     const stepBadge = document.getElementById("stepBadge");
@@ -211,9 +235,11 @@ _CHAT_HTML = r"""<!doctype html>
       ].join("\n");
       const presets = {
         INITIAL_CONTACT: ["Hello"],
-        AWAITING_INTAKE: [sampleIntake, "Speak with Angad"],
+        AWAITING_INTAKE: DEBUG ? [sampleIntake, "Speak with Angad"] : ["Speak with Angad"],
         DRAFTING: ["Speak with Angad"],
-        PROPOSAL_SENT: ["Accept", "Request changes", "Can you also add Slack alerts for new bookings?", "Not interested"],
+        PROPOSAL_SENT: DEBUG
+          ? ["Accept", "Request changes", "Can you also add Slack alerts for new bookings?", "Not interested"]
+          : ["Accept", "Request changes", "Not interested"],
         REVISING: ["Speak with Angad", "Not interested"],
         AWAITING_SCOPE_CONFIRM: ["CONFIRM", "Request changes"],
         ACCEPTED: ["Speak with Angad"],
@@ -247,22 +273,32 @@ _CHAT_HTML = r"""<!doctype html>
           body: JSON.stringify({ phone, body: trimmed }),
         });
         if (!resp.ok) {
-          appendBubble("sys", "Error " + resp.status + ": " + (await resp.text()));
+          let detail = "";
+          try { detail = (await resp.json()).detail; } catch (e) { /* not JSON */ }
+          if (resp.status === 429 && typeof detail === "string") {
+            appendBubble("sys", detail);
+          } else if (DEBUG) {
+            appendBubble("sys", "Error " + resp.status + ": " + JSON.stringify(detail));
+          } else {
+            appendBubble("sys", "Sorry, something went wrong. Please try again in a moment.");
+          }
           return;
         }
         const data = await resp.json();
         setStep(data.workflow_step, data.client_type, data.reply_buttons);
 
         if (data.reply) {
-          const meta = `${data.workflow_step} · ${data.consent_status} · llm=${data.llm_called}`;
+          const meta = DEBUG ? `${data.workflow_step} · ${data.consent_status} · llm=${data.llm_called}` : "";
           appendBubble("agent", data.reply, meta);
-        } else {
+        } else if (DEBUG) {
           appendBubble("sys", "(No reply sent — conversation is " + data.consent_status + ")");
+        } else if (data.consent_status === "OPTED_OUT") {
+          appendBubble("sys", "You have opted out. Send START to chat again.");
         }
         shown += data.reply ? 2 : 1;
         await refreshHistory();
       } catch (err) {
-        appendBubble("sys", "Network error: " + err.message);
+        appendBubble("sys", DEBUG ? "Network error: " + err.message : "Can't reach the assistant right now. Please try again.");
       } finally {
         sendBtn.disabled = false;
         inputEl.focus();
@@ -276,7 +312,7 @@ _CHAT_HTML = r"""<!doctype html>
 
     function setStep(step, clientType, buttons) {
       currentStep = step;
-      stepBadge.textContent = step + (clientType ? " · " + clientType : "");
+      stepBadge.textContent = DEBUG ? step + (clientType ? " · " + clientType : "") : (STEP_LABELS[step] || "");
       renderChips(step, buttons);
       schedulePoll();
     }
@@ -331,7 +367,7 @@ _CHAT_HTML = r"""<!doctype html>
       localStorage.setItem("angad_ai_chat_phone", phone);
       messagesEl.innerHTML = "";
       shown = 0;
-      appendBubble("sys", "Started a fresh chat session. Send 'Hello' to begin.");
+      appendBubble("sys", "New chat started. Say Hello to begin.");
       setStep("INITIAL_CONTACT");
       inputEl.focus();
     });
@@ -341,13 +377,15 @@ _CHAT_HTML = r"""<!doctype html>
       try {
         const data = await refreshHistory();
         if (!data || data.items.length === 0) {
-          appendBubble("sys", "Connected to live Angad AI Services backend. Type 'Hello' or click a quick reply below.");
+          appendBubble("sys", DEBUG
+            ? "Connected to live Angad AI Services backend. Type 'Hello' or click a quick reply below."
+            : "Hi! I'm Angad's assistant. Say Hello to start, and you'll get a tailored AI proposal within 30 minutes.");
         } else {
           appendBubble("sys", "Earlier messages restored. Click New Chat to start over.");
           setStep(data.workflow_step);
         }
       } catch (err) {
-        appendBubble("sys", "Network error: " + err.message);
+        appendBubble("sys", DEBUG ? "Network error: " + err.message : "Can't reach the assistant right now. Please refresh in a moment.");
       }
     })();
   </script>
@@ -360,14 +398,26 @@ _CHAT_HTML = r"""<!doctype html>
 @router.get("/chat", response_class=HTMLResponse)
 def live_chat_ui() -> HTMLResponse:
     """Real-time mobile & desktop Web Chat UI backed by the exact same intake pipeline."""
-    digits = re.sub(r"\D", "", get_settings().whatsapp_display_number or "")
+    settings = get_settings()
+    digits = re.sub(r"\D", "", settings.whatsapp_display_number or "")
     link = (
         f'<a class="wa-btn" href="https://wa.me/{digits}?text=Hello" target="_blank" '
         f'rel="noopener noreferrer">WhatsApp</a>'
         if digits
         else ""
     )
-    return HTMLResponse(content=_CHAT_HTML.replace("<!--WHATSAPP_LINK-->", link))
+    portfolio = settings.portfolio_url.strip()
+    portfolio_link = (
+        f'<a href="{html.escape(portfolio, quote=True)}" target="_blank" rel="noopener noreferrer">See our work</a>'
+        if portfolio.startswith(("https://", "http://"))
+        else ""
+    )
+    page = (
+        _CHAT_HTML.replace("<!--WHATSAPP_LINK-->", link)
+        .replace("<!--PORTFOLIO_LINK-->", portfolio_link)
+        .replace("/*CHAT_DEBUG*/false", "true" if settings.chat_debug else "false")
+    )
+    return HTMLResponse(content=page)
 
 _BASE_STYLE = """
 <style>
