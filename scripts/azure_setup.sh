@@ -17,7 +17,7 @@ RG="${RG:-angad-ai}"
 LOCATION="${LOCATION:-canadacentral}"          # app + database (data stays in Canada)
 AI_PROVIDER="${AI_PROVIDER:-openai}"            # openai (default) | azure_openai
 OPENAI_CHAT_MODEL="${OPENAI_CHAT_MODEL:-gpt-4o-mini}"
-OPENAI_PROPOSAL_MODEL="${OPENAI_PROPOSAL_MODEL:-gpt-4o-mini}"   # gpt-4o later, for better proposals
+OPENAI_PROPOSAL_MODEL="${OPENAI_PROPOSAL_MODEL:-gpt-4o}"        # gpt-4o-mini misjudges feasibility; see README
 AI_LOCATION="${AI_LOCATION:-canadaeast}"       # Azure OpenAI region (AI_PROVIDER=azure_openai only)
 DB_SERVER="${DB_SERVER:-angad-ai-db-$(whoami | tr -cd 'a-z0-9' | head -c 6)}"
 DB_NAME="${DB_NAME:-relayquote}"

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from app.config import clear_settings_cache
+from app.config import Settings, clear_settings_cache
+
+# Tests never read the developer's local .env (real keys, local database, admin password):
+# they run on code defaults plus what each test sets.
+Settings.model_config["env_file"] = None
 
 
 @pytest.fixture(autouse=True)

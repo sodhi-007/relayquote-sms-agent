@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Iterable, Optional
 
-from app.schemas import ProposalDraft, SpecificRequest
+from app.schemas import ProposalDraft, RequestCoverage, SpecificRequest
 
 # The building blocks the pricing code knows how to price. The AI may only use these.
 KNOWN_COMPONENTS: dict[str, str] = {
@@ -43,6 +43,69 @@ _PROMISE_RE = re.compile(
     r"|\bnever (?:fails?|makes? mistakes|wrong)\b|\bperfect accuracy\b",
     re.IGNORECASE,
 )
+
+
+# Paid add-ons the AI may only pick when the client explicitly asked for them. Being located in
+# Canada is not a residency requirement; "data must stay in Canada" is.
+_RESIDENCY_RE = re.compile(
+    r"residen(?:cy|t)|\bpipeda\b|\bphipa\b|\blaw\s*25\b|\bon[- ]?prem"
+    r"|\b(?:stay|stays|stored|store|hosted|host|kept|keep|remain|remains|reside|located)\s+"
+    r"(?:\w+\s+){0,3}(?:in|within)\s+canada"
+    r"|\bcanadian\s+(?:servers?|hosting|data\s*cent(?:er|re)s?|cloud|region)",
+    re.IGNORECASE,
+)
+_PRIVATE_HOSTING_RE = re.compile(
+    r"\bon[- ]?prem|\bself[- ]?host|\bprivate\s+(?:cloud|servers?|llm|models?|deployment|hosting)"
+    r"|\bown\s+(?:servers?|infrastructure|data\s*cent(?:er|re))|\bair[- ]?gapped"
+    r"|\bnever\s+leaves?\b|\b(?:must|should|cannot|can't|can\s?not)\s+(?:not\s+)?leave\b",
+    re.IGNORECASE,
+)
+# When the AI answers one request twice, keep the more cautious answer.
+_CAUTION = {"covered": 0, "covered_with_constraint": 1, "not_feasible_now": 2}
+
+
+def normalize_draft(draft: ProposalDraft, requests: list[SpecificRequest], client_text: str = "") -> list[str]:
+    """Fix, in place, mistakes code can fix safely, before the checks run. Returns what changed.
+
+    The AI often answers one request twice when two use cases help with it; a repair round tends
+    to send the same draft back, so code keeps one answer instead of rejecting the draft. Paid
+    add-ons the client never asked for are removed, so the price reflects what they asked for.
+    """
+    notes: list[str] = []
+    known = {r.id for r in requests}
+
+    kept: dict[str, RequestCoverage] = {}
+    for cov in draft.request_coverage:
+        if cov.request_id not in known:
+            notes.append(f"dropped an answer to unknown request {cov.request_id}")
+            continue
+        previous = kept.get(cov.request_id)
+        if previous is None:
+            kept[cov.request_id] = cov
+            continue
+        notes.append(f"merged a duplicate answer for {cov.request_id}")
+        if _CAUTION[cov.status] > _CAUTION[previous.status]:
+            kept[cov.request_id] = cov
+    draft.request_coverage = list(kept.values())
+
+    use_cases = {uc.ref: uc for uc in draft.use_cases}
+    for uc in draft.use_cases:
+        unknown = [r for r in uc.addresses_requests if r not in known]
+        if unknown:
+            notes.append(f"{uc.ref}: dropped unknown request ids {unknown}")
+            uc.addresses_requests = [r for r in uc.addresses_requests if r in known]
+    for cov in draft.request_coverage:
+        uc = use_cases.get(cov.use_case_ref or "")
+        if uc is not None and cov.status != "not_feasible_now" and cov.request_id not in uc.addresses_requests:
+            uc.addresses_requests.append(cov.request_id)
+
+    if "canada_residency" in draft.sizing.compliance_flags and not _RESIDENCY_RE.search(client_text):
+        draft.sizing.compliance_flags = [f for f in draft.sizing.compliance_flags if f != "canada_residency"]
+        notes.append("removed canada_residency: the client did not ask for data to stay in Canada")
+    if draft.sizing.hosting_mode == "private_llm" and not _PRIVATE_HOSTING_RE.search(client_text):
+        draft.sizing.hosting_mode = "cloud"
+        notes.append("removed private hosting: the client did not ask for it")
+    return notes
 
 
 def _compact(text: str) -> str:
