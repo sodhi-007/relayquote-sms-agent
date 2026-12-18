@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.db import Conversation, Job, Proposal, ensure_utc, utcnow
 from app.followups import note_client_turn
-from app.proposal_checks import KNOWN_COMPONENTS, validate_draft
+from app.proposal_checks import KNOWN_COMPONENTS, normalize_draft, validate_draft
 from app.rules import can_send, get_logger
 from app.schemas import IntakeRecord, ProposalDraft, SpecificRequest
 from app.worker import register_handler
@@ -152,6 +152,9 @@ def devise_checked_draft(
     def check(step: str, candidate: ProposalDraft) -> list[str]:
         if not change_ids:
             candidate.revision_notes = []  # only revisions carry notes
+        fixed = normalize_draft(candidate, record.specific_requests, client_text)
+        if fixed:
+            audit.setdefault("normalized", []).append({"step": step, "changes": fixed})
         errors = validate_draft(candidate, record.specific_requests, catalog_ids, client_text, change_ids)
         audit["rounds"].append({"step": step, "errors": errors})
         return errors

@@ -10,8 +10,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings, clear_settings_cache
-from app.llm_client import LLMClient
-from app.schemas import ProposalReplyIntent
+from app.llm_client import _STRICT_KEYWORDS, LLMClient, strict_json_schema
+from app.schemas import CriticVerdict, ExtractedIntake, ProposalDraft, ProposalReplyIntent
 from test_pipeline import test_client  # noqa: F401  (fixture)
 
 _INTENT = {"kind": "question", "changes": [], "new_requests": [], "drop_requests": [], "answer": ""}
@@ -105,3 +105,47 @@ def test_twilio_webhook_rejects_unsigned_requests_by_default(
         "/webhooks/twilio", data={"From": "+14165550999", "Body": "Hello", "MessageSid": "SMfake1"}
     )
     assert resp.status_code == 403
+
+
+def _schema_nodes(node: object):
+    """Every schema node (not the field-name maps under properties / $defs)."""
+    if isinstance(node, dict):
+        yield node
+        for key, value in node.items():
+            if key in ("properties", "$defs"):
+                for sub in value.values():
+                    yield from _schema_nodes(sub)
+            elif isinstance(value, (dict, list)):
+                yield from _schema_nodes(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _schema_nodes(item)
+
+
+def _objects(node: object):
+    if isinstance(node, dict):
+        if node.get("type") == "object":
+            yield node
+        for value in node.values():
+            yield from _objects(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _objects(item)
+
+
+@pytest.mark.parametrize("schema_cls", [ExtractedIntake, ProposalDraft, ProposalReplyIntent, CriticVerdict])
+def test_schemas_sent_to_openai_are_strict(schema_cls: type) -> None:
+    schema = strict_json_schema(schema_cls)
+    objects = list(_objects(schema))
+    assert objects, "expected at least one object schema"
+    for obj in objects:
+        assert obj["additionalProperties"] is False
+        assert sorted(obj["required"]) == sorted(obj["properties"])
+    for node in _schema_nodes(schema):
+        assert set(node) <= _STRICT_KEYWORDS, sorted(set(node) - _STRICT_KEYWORDS)
+
+
+def test_openai_request_uses_strict_mode(http: MagicMock) -> None:
+    _call(_settings(openai_api_key="test-key"))
+    sent = http.post.call_args.kwargs["json"]["response_format"]["json_schema"]
+    assert sent["strict"] is True and sent["schema"]["additionalProperties"] is False

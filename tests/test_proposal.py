@@ -13,7 +13,7 @@ from sqlalchemy import select
 from app.db import Conversation, Handoff, Job, Message, Proposal, get_session_factory, utcnow
 from app.llm_client import LLMClient
 from app.pricing_engine import calculate_proposal_pricing
-from app.proposal_checks import validate_draft
+from app.proposal_checks import normalize_draft, validate_draft
 from app.proposal_mock import mock_devise_proposal
 from app.schemas import (
     CriticVerdict,
@@ -184,6 +184,72 @@ def test_out_of_range_total_gets_a_scope_lock_note() -> None:
 # ---------------------------------------------------------------------------------------------
 # The job, end to end (MOCK_LLM)
 # ---------------------------------------------------------------------------------------------
+
+
+def test_normalize_merges_a_duplicate_answer_keeping_the_more_cautious_one() -> None:
+    draft = _draft(
+        use_cases=[_use_case("UC1", addresses_requests=["R1"]), _use_case("UC2", name="Reminders", addresses_requests=[])],
+        request_coverage=[
+            RequestCoverage(request_id="R1", status="covered", use_case_ref="UC1", explanation="UC1 books slots on WhatsApp."),
+            RequestCoverage(request_id="R2", status="covered", use_case_ref="UC1", explanation="Stored in Canadian data centres."),
+            RequestCoverage(
+                request_id="R2",
+                status="covered_with_constraint",
+                use_case_ref="UC2",
+                explanation="UC2 runs in a Canadian cloud region.",
+            ),
+            RequestCoverage(request_id="R9", status="covered", use_case_ref="UC1", explanation="Something never asked for."),
+        ],
+    )
+    notes = normalize_draft(draft, REQUESTS, "Patient data must stay in Canada")
+    assert [(c.request_id, c.status, c.use_case_ref) for c in draft.request_coverage] == [
+        ("R1", "covered", "UC1"),
+        ("R2", "covered_with_constraint", "UC2"),
+    ]
+    assert draft.use_cases[1].addresses_requests == ["R2"]
+    assert notes == ["merged a duplicate answer for R2", "dropped an answer to unknown request R9"]
+    assert validate_draft(draft, REQUESTS, CATALOG) == []
+
+
+@pytest.mark.parametrize(
+    ("client_text", "keeps_residency", "keeps_private"),
+    [
+        ("Patient data must stay in Canada", True, False),
+        ("We follow PIPEDA and need Canadian servers", True, False),
+        ("Everything must be self-hosted on our own servers", False, True),
+        ("TransCanada Freight, a logistics company in Montreal, Canada", False, False),
+        ("A Shopify store; replies in French and English", False, False),
+    ],
+)
+def test_normalize_removes_paid_add_ons_the_client_never_asked_for(
+    client_text: str, keeps_residency: bool, keeps_private: bool
+) -> None:
+    draft = _draft(sizing=ProposalSizing(hosting_mode="private_llm", compliance_flags=["canada_residency", "pii_soc2"]))
+    normalize_draft(draft, REQUESTS, client_text)
+    assert ("canada_residency" in draft.sizing.compliance_flags) is keeps_residency
+    assert "pii_soc2" in draft.sizing.compliance_flags
+    assert (draft.sizing.hosting_mode == "private_llm") is keeps_private
+
+
+def test_duplicate_answers_from_the_ai_no_longer_cost_a_repair_round(
+    test_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def devise_with_duplicate(self: LLMClient, payload: dict) -> ProposalDraft:
+        draft = mock_devise_proposal(payload)
+        draft.request_coverage.append(draft.request_coverage[0].model_copy())
+        return draft
+
+    def repair(self: LLMClient, *args: Any) -> ProposalDraft:
+        raise AssertionError("a duplicate answer should be merged by code, not repaired")
+
+    monkeypatch.setattr(LLMClient, "devise_proposal", devise_with_duplicate)
+    monkeypatch.setattr(LLMClient, "repair_proposal", repair)
+    _submit_intake(test_client, "+14165557010")
+    run_pending_jobs()
+    conversation, [proposal], _ = _state()
+    assert conversation.workflow_step == "PROPOSAL_SENT"
+    assert proposal.audit["rounds"] == [{"step": "devise", "errors": []}]
+    assert proposal.audit["normalized"][0]["changes"] == ["merged a duplicate answer for R1"]
 
 
 def _submit_intake(client: TestClient, phone: str, requests: str = "") -> None:

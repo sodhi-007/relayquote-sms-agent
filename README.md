@@ -303,7 +303,7 @@ The AI runs on **OpenAI with your own API key** (prepaid credit). Azure OpenAI i
 | --- | --- | --- |
 | App (Docker image, Always On so the job worker never sleeps) | Azure App Service, Linux B1, Canada Central | ~$13 from the student credit |
 | Database | Azure PostgreSQL Flexible Server, Burstable B1ms, 32 GB, Canada Central | ~$13-16 from the credit (may be free for 12 months) |
-| AI | OpenAI: `gpt-4o-mini` for chat and, while testing, proposals (switch `PROPOSAL_MODEL` to `gpt-4o` for better proposals) | pay per use from your OpenAI credit: under 1 cent per proposal on `gpt-4o-mini`, roughly 5-10 cents on `gpt-4o` |
+| AI | OpenAI: `gpt-4o-mini` for chat, `gpt-4o` for proposals (in tests `gpt-4o-mini` marked third-party integrations as fully covered and proposed overlapping use cases) | pay per use from your OpenAI credit: about 5-10 cents per proposal on `gpt-4o`, under 1 cent for chat turns |
 
 **One-time setup** (about 15 minutes):
 1. Merge to `main` once so GitHub Actions builds the first image (`ghcr.io/sodhi-007/relayquote-sms-agent:<commit>`). The deploy step is skipped until Azure exists.
