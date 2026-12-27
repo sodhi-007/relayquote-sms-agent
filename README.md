@@ -7,7 +7,7 @@ A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a 
 **Build status:** Phases 0-4 are built: foundations, intake, automatic proposal, negotiation (scope lock, rejection), and follow-ups with archiving and an admin view. Going live needs the owner items listed under the [Roadmap](#roadmap).
 
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
-- **Hosting:** Azure App Service + Azure Database for PostgreSQL + Azure OpenAI, deployed by GitHub Actions on every merge to `main` (see [Deploying to Azure](#deploying-to-azure)). The earlier Railway deployment is being retired.
+- **Hosting:** The Azure pilot uses Azure Container Apps and Azure Database for PostgreSQL in Canada Central. GitHub Actions builds the Docker image on merges to `main`. See [Deploying to Azure](#deploying-to-azure).
 - **Automated Eval Scorecard:** [`evals/REPORT.md`](./evals/REPORT.md)
 
 ---
@@ -55,7 +55,7 @@ A fixed pipeline of focused AI steps with code checks between them, so timing is
 | A. Ground | Code | Top 6 catalog use cases for this client (`retrieve_use_cases`) |
 | B. Devise | AI (`PROPOSAL_MODEL`) | `ProposalDraft`: 2-4 use cases (catalog or new), one answer per request, deliverables, constraints. No prices shown or allowed. |
 | C. Check | Code (`app/proposal_checks.py`) | Every request answered exactly once, known components only, no amounts or absolute promises, length limits. Up to 2 AI repair rounds with the exact errors. |
-| E. Critic | AI (cheap model) | Does each answer really address its request? One repair round if not; a critic failure never blocks a valid draft. |
+| E. Critic | AI (cheap model) | Checks whether each answer addresses the request, each workflow is included or explicitly deferred, and deliverables match the stated phases and prerequisites. Can request one repair. |
 | D. Price | Code (`calculate_proposal_pricing`) | Build fees split into Phase 1 and later phases, fixed-fee Discovery items, monthly running costs, retainer, out-of-range note. |
 | F. Render | Code (`app/proposal_service.py`) | A stored, versioned `proposals` row with an audit trail; `/proposal/{token}` page and `.pdf` (WeasyPrint). |
 | G. Send | Code | Only if the client is still opted in and waiting. WhatsApp gets the PDF + buttons; SMS gets the summary and link. |
@@ -63,6 +63,8 @@ A fixed pipeline of focused AI steps with code checks between them, so timing is
 AI or network errors retry the job after 1, 3 and 9 minutes. A proposal is marked sent before delivery, so a retry never sends twice. Each request is marked **covered**, **covered with a condition** or **not feasible yet** (with an alternative).
 
 Conversations left in a state from the earlier instant-quote flow restart at the greeting with the new intake.
+
+The proposal opens with the recommended work, the Phase 1 build estimate, estimated monthly running costs, and the deliverables the client can check. The web page and PDF then pair each request with its answer and conditions, list use cases in phase order, and itemize the price. The proposal writer can recommend a single workflow when that meets the client's needs. Follow-up answers draw on the saved version, including its request explanations and alternatives.
 
 ### Negotiation and closing (`app/negotiation.py`)
 
@@ -297,6 +299,12 @@ Slow work (reading WhatsApp files, drafting and revising proposals, owner emails
 
 ### Deploying to Azure
 
+The pilot runs in the **Azure for Students** subscription, in resource group `angad-ai`. Container App `angad-ai-web` uses one Consumption replica so the in-process proposal worker can keep running. It listens on port 8000 and checks `/health` against PostgreSQL. Credentials are Container Apps secrets referenced from the revision's environment variables. The pilot runs the real AI (`MOCK_LLM=false`); set it to `true` on a new revision for a free smoke test.
+
+The workflow builds a commit-tagged image in GHCR. To deploy a newer image to the pilot, create a revision of `angad-ai-web` with the new image and verify `/health`. The workflow's automatic deploy step targets App Service only, so it is skipped for the Container App: deploy a new image to the pilot by hand until the workflow is switched to Container Apps.
+
+#### App Service deployment
+
 While the product is being built and tested, it runs on the Azure for Students subscription: hosting and the database are paid from its credit, and no card is on file, so nothing can be charged. When the credit or the 12 months run out, the resources stop until the subscription is upgraded. **Before real clients use it, move to a paid plan** (Azure pay-as-you-go, or Railway Hobby): the student offer is meant for learning and non-commercial use.
 
 The AI runs on **OpenAI with your own API key** (prepaid credit). Azure OpenAI is supported too (`AI_PROVIDER=azure_openai` when running the setup script), but only on a subscription with real model quota: Azure for Students allows about 1,000 tokens per minute, less than a single proposal needs.
@@ -316,6 +324,7 @@ The AI runs on **OpenAI with your own API key** (prepaid credit). Azure OpenAI i
    bash scripts/azure_setup.sh
    ```
    It creates the resource group `angad-ai`, the database, the App Service and all app settings. It asks for your OpenAI API key (hidden while you type), the alert email and the Gmail App Password (both optional), generates every other password and key itself, and connects GitHub deploys (publish profile secret plus `AZURE_WEBAPP_NAME` / `AZURE_WEBAPP_URL` variables). Re-running it keeps existing resources and secrets.
+   If B1 quota is unavailable in Canada Central, check App Service quotas for **Azure for Students** in the portal. If Canada East has B1 quota, re-run with `APP_LOCATION=canadaeast bash scripts/azure_setup.sh`. This changes the location of the new App Service plan and keeps the existing database in Canada Central. If the first run created PostgreSQL but stopped before configuring the web app, the script reuses the matching credentials from `~/.angad-ai/postgres.txt` or asks for the database password privately.
 4. Open `https://<your-app>.azurewebsites.net/health` (the first start takes a few minutes). Then turn on the real AI:
    `az webapp config appsettings set -g angad-ai -n <your-app> --settings MOCK_LLM=false`
 

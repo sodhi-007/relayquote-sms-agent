@@ -222,6 +222,7 @@ class CriticVerdict(BaseModel):
     """Second opinion on whether each request's answer really addresses it."""
 
     weak_answers: list[WeakAnswer] = Field(default_factory=list)
+    scope_issues: list[str] = Field(default_factory=list)
 
 
 class ProposalLineItem(PricingLineItem):

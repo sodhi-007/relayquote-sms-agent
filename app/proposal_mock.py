@@ -288,6 +288,11 @@ def mock_classify_reply(context: dict[str, Any]) -> ProposalReplyIntent:
     if lowered.endswith("?") and not _says(lowered, _CHANGE_VERBS) and not _REQUEST_QUESTION.search(lowered):
         if _says(lowered, _UNANSWERABLE):
             return ProposalReplyIntent(kind="question")  # the proposal does not say
+        proposal = context.get("proposal") or {}
+        for entry in proposal.get("requests", []):
+            if _says(lowered, (str(entry["id"]).lower(),)) and entry.get("explanation"):
+                answer = " ".join(filter(None, (entry["explanation"], entry.get("alternative"))))
+                return ProposalReplyIntent(kind="question", answer=answer)
         return ProposalReplyIntent(
             kind="question",
             answer="Everything included is listed in your proposal, under each use case and in the Phase 1 deliverables.",

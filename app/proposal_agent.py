@@ -124,10 +124,16 @@ def _review_payload(draft: ProposalDraft, record: IntakeRecord) -> dict[str, Any
                 "status": cov.status,
                 "explanation": cov.explanation,
                 "alternative": cov.alternative,
-                "use_case": {"name": uc.name, "how_it_works": uc.how_it_works} if uc else None,
+                "use_case": {"ref": uc.ref, "name": uc.name, "phase": uc.phase, "how_it_works": uc.how_it_works} if uc else None,
             }
         )
-    return {"client_business": record.business_description, "requests": items}
+    return {
+        "client_business": record.business_description, "workflows": record.workflows,
+        "pain_points": record.pain_points, "constraints": draft.constraints, "requests": items,
+        "hosting_mode": draft.sizing.hosting_mode, "phase1_deliverables": draft.phase1_deliverables,
+        "use_cases": [{"ref": uc.ref, "name": uc.name, "phase": uc.phase, "how_it_works": uc.how_it_works}
+                      for uc in draft.use_cases],
+    }
 
 
 def devise_checked_draft(
@@ -173,17 +179,18 @@ def devise_checked_draft(
     if errors:
         raise ProposalRejected(errors)
 
-    if not record.specific_requests or time.monotonic() - started > TIME_BUDGET_SECONDS:
+    if time.monotonic() - started > TIME_BUDGET_SECONDS:
         return draft
     try:
         verdict = llm.critique_proposal(_review_payload(draft, record))
         weak = [w for w in verdict.weak_answers if any(r.id == w.request_id for r in record.specific_requests)]
         audit["critic"] = [w.model_dump() for w in weak]
-        if weak:
+        audit["scope_issues"] = verdict.scope_issues
+        if weak or verdict.scope_issues:
             problems = [
-                f"{w.request_id}: {w.problem} Rewrite this answer so it directly addresses the client's request."
+                f"{w.request_id}: {w.problem} Align the answer, use case and deliverables with the request and its prerequisites."
                 for w in weak
-            ]
+            ] + verdict.scope_issues
             candidate = llm.repair_proposal(payload, draft, problems)
             if not check("critic_repair", candidate):
                 draft = candidate

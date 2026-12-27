@@ -120,6 +120,8 @@ def test_valid_draft_passes() -> None:
         ({"phase1_deliverables": ["Just one"]}, "List 3-6 phase 1 deliverables"),
         ({"executive_summary": "All of this for only $4,000 total."}, "executive_summary mentions the amount '$4,000'"),
         ({"executive_summary": "Costs about 900 dollars a month."}, "executive_summary mentions the amount '900 dollars'"),
+        ({"executive_summary": "We process reminders using private hosting."}, "outside the priced cloud scope"),
+        ({"executive_summary": "We ensure correct responses."}, "absolute promise"),
         ({"executive_summary": "We guarantee 100% accuracy."}, "absolute promise"),
         ({"use_cases": [_use_case(), _use_case()]}, "duplicated: UC1"),
     ],
@@ -306,6 +308,30 @@ def test_repair_round_fixes_an_unanswered_request(test_client: TestClient, monke
     assert proposal.audit["rounds"][1]["errors"] == []
 
 
+def test_critic_can_repair_an_omitted_workflow_without_flagging_a_request(
+    test_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    issue = "State whether driver dispatch is included or deferred."
+
+    def review(self, payload):
+        assert payload["workflows"] and payload["use_cases"][0]["how_it_works"]
+        return CriticVerdict(scope_issues=[issue])
+
+    def repair(self, payload, previous, problems):
+        assert issue in problems
+        fixed = previous.model_copy(deep=True)
+        fixed.constraints.append("Driver dispatch is outside Phase 1.")
+        return fixed
+
+    monkeypatch.setattr(LLMClient, "critique_proposal", review)
+    monkeypatch.setattr(LLMClient, "repair_proposal", repair)
+    _submit_intake(test_client, "+15555557009")
+    run_pending_jobs()
+    _, [proposal], _ = _state()
+    assert proposal.audit["scope_issues"] == [issue]
+    assert "Driver dispatch is outside Phase 1." in proposal.draft["constraints"]
+
+
 def test_critic_flags_a_weak_answer_and_it_is_rewritten(test_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         LLMClient,
@@ -468,3 +494,18 @@ def test_ai_never_sees_the_phone_number(test_client: TestClient, monkeypatch: py
     with get_session_factory()() as db:
         outbound = db.scalars(select(Message).where(Message.direction == "OUTBOUND")).all()
         assert not any("/proposal/" in m.body for m in outbound)  # web chat: nothing pushed; DONE shows it
+
+
+@pytest.mark.parametrize(
+    ("constraint", "flagged"),
+    [
+        ("Strict data residency requires private hosting, which is not included in this scope.", False),
+        ("This proposal does not include private hosting.", False),
+        ("A self-hosted model is available as a separate quote.", False),
+        ("We will use private hosting for the model.", True),
+        ("UC1 runs via a private LLM in your office.", True),
+    ],
+)
+def test_private_hosting_check_flags_promises_but_not_refusals(constraint: str, flagged: bool) -> None:
+    errors = validate_draft(_draft(constraints=[constraint]), REQUESTS, CATALOG)
+    assert any("private hosting" in e for e in errors) is flagged

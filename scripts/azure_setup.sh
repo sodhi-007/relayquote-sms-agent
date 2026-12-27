@@ -15,6 +15,7 @@ set -euo pipefail
 SUBSCRIPTION="${SUBSCRIPTION:-Azure for Students}"
 RG="${RG:-angad-ai}"
 LOCATION="${LOCATION:-canadacentral}"          # app + database (data stays in Canada)
+APP_LOCATION="${APP_LOCATION:-$LOCATION}"      # override just the app region if B1 quota is unavailable
 AI_PROVIDER="${AI_PROVIDER:-openai}"            # openai (default) | azure_openai
 OPENAI_CHAT_MODEL="${OPENAI_CHAT_MODEL:-gpt-4o-mini}"
 OPENAI_PROPOSAL_MODEL="${OPENAI_PROPOSAL_MODEL:-gpt-4o}"        # gpt-4o-mini misjudges feasibility; see README
@@ -32,6 +33,7 @@ PROPOSAL_MODEL_VERSION="${PROPOSAL_MODEL_VERSION:-2024-11-20}"
 DEPLOY_SKU="${DEPLOY_SKU:-GlobalStandard}"     # or Standard, to keep AI processing in AI_LOCATION
 REPO="${REPO:-sodhi-007/relayquote-sms-agent}"
 IMAGE="${IMAGE:-ghcr.io/${REPO}:$(git rev-parse origin/main 2>/dev/null || echo latest)}"
+DB_CREDENTIALS_FILE="$HOME/.angad-ai/postgres.txt"
 
 step() { printf '\n== %s\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
@@ -64,19 +66,39 @@ else
     --admin-user "$DB_ADMIN" --admin-password "$DB_PASSWORD" \
     --public-access 0.0.0.0 --yes -o none
   mkdir -p "$HOME/.angad-ai" && chmod 700 "$HOME/.angad-ai"
-  printf 'host=%s.postgres.database.azure.com user=%s password=%s db=%s\n' \
-    "$DB_SERVER" "$DB_ADMIN" "$DB_PASSWORD" "$DB_NAME" > "$HOME/.angad-ai/postgres.txt"
-  chmod 600 "$HOME/.angad-ai/postgres.txt"
+  (umask 077; printf 'host=%s.postgres.database.azure.com user=%s password=%s db=%s\n' \
+    "$DB_SERVER" "$DB_ADMIN" "$DB_PASSWORD" "$DB_NAME" > "$DB_CREDENTIALS_FILE")
+  chmod 600 "$DB_CREDENTIALS_FILE"
   note "Database password saved to ~/.angad-ai/postgres.txt (move it to your password manager)."
 fi
-az postgres flexible-server db create -g "$RG" -s "$DB_SERVER" -d "$DB_NAME" -o none 2>/dev/null || true
+EXISTING_DB="$(az postgres flexible-server db list -g "$RG" --server-name "$DB_SERVER" \
+    --query "[?name=='$DB_NAME'].name" -o tsv)"
+if [ -z "$EXISTING_DB" ]; then
+  # The create command's database-name option differs between Azure CLI versions.
+  DB_CREATE_HELP="$(az postgres flexible-server db create --help)"
+  DB_NAME_OPTION=--name
+  if [[ "$DB_CREATE_HELP" == *--database-name* ]]; then
+    DB_NAME_OPTION=--database-name
+  fi
+  az postgres flexible-server db create -g "$RG" --server-name "$DB_SERVER" "$DB_NAME_OPTION" "$DB_NAME" -o none
+fi
+
+# Check App Service quota before asking for the OpenAI key.
+step "App Service plan $PLAN (Linux B1, $APP_LOCATION)"
+az appservice plan show -g "$RG" -n "$PLAN" >/dev/null 2>&1 || \
+  az appservice plan create -g "$RG" -n "$PLAN" -l "$APP_LOCATION" --is-linux --sku B1 -o none
+
+if [ -z "$APP" ]; then
+  APP="$(az webapp list -g "$RG" --query '[0].name' -o tsv 2>/dev/null || true)"
+  [ -n "$APP" ] || APP="angad-ai-$(rand 6 | tr 'A-Z' 'a-z')"
+fi
 
 # --- AI --------------------------------------------------------------------------------------
 AI_SETTINGS=()
 if [ "$AI_PROVIDER" = "openai" ]; then
   step "AI: OpenAI ($OPENAI_CHAT_MODEL for chat, $OPENAI_PROPOSAL_MODEL for proposals)"
   AI_SETTINGS=("LLM_PROVIDER=openai" "OPENAI_MODEL=$OPENAI_CHAT_MODEL" "PROPOSAL_MODEL=$OPENAI_PROPOSAL_MODEL")
-  CURRENT_KEY_SET="$(az webapp config appsettings list -g "$RG" -n "${APP:-none}" --query "[?name=='OPENAI_API_KEY'].name" -o tsv 2>/dev/null || true)"
+  CURRENT_KEY_SET="$(az webapp config appsettings list -g "$RG" -n "$APP" --query "[?name=='OPENAI_API_KEY'].name" -o tsv 2>/dev/null || true)"
   if [ -z "$CURRENT_KEY_SET" ]; then
     printf '   OpenAI API key (sk-..., not shown; leave empty to keep the current one or add it later): '
     read -rs OPENAI_KEY; echo
@@ -114,15 +136,7 @@ AI_SETTINGS=(
 )
 fi
 
-# --- App Service -------------------------------------------------------------------------------
-step "App Service plan $PLAN (Linux B1)"
-az appservice plan show -g "$RG" -n "$PLAN" >/dev/null 2>&1 || \
-  az appservice plan create -g "$RG" -n "$PLAN" -l "$LOCATION" --is-linux --sku B1 -o none
-
-if [ -z "$APP" ]; then
-  APP="$(az webapp list -g "$RG" --query '[0].name' -o tsv 2>/dev/null || true)"
-  [ -n "$APP" ] || APP="angad-ai-$(rand 6 | tr 'A-Z' 'a-z')"
-fi
+# --- Web app -----------------------------------------------------------------------------------
 step "Web app $APP running $IMAGE"
 if ! az webapp show -g "$RG" -n "$APP" >/dev/null 2>&1; then
   az webapp create -g "$RG" -p "$PLAN" -n "$APP" --container-image-name "$IMAGE" -o none
@@ -134,7 +148,7 @@ HOST="$(az webapp show -g "$RG" -n "$APP" --query defaultHostName -o tsv)"
 URL="https://$HOST"
 
 step "App settings"
-EXISTING="$(az webapp config appsettings list -g "$RG" -n "$APP" --query '[].name' -o tsv 2>/dev/null || true)"
+EXISTING="$(az webapp config appsettings list -g "$RG" -n "$APP" --query '[].name' -o tsv)"
 has() { printf '%s\n' "$EXISTING" | grep -qx "$1"; }
 SETTINGS=(
   "WEBSITES_PORT=8000"
@@ -144,9 +158,27 @@ SETTINGS=(
 )
 has MOCK_LLM || SETTINGS+=("MOCK_LLM=true")                 # switch to false after the first check
 has DEMO_CHAT_ENABLED || SETTINGS+=("DEMO_CHAT_ENABLED=true")
-[ -n "$DB_PASSWORD" ] && SETTINGS+=(
-  "DATABASE_URL=postgresql://$DB_ADMIN:$DB_PASSWORD@$DB_SERVER.postgres.database.azure.com:5432/$DB_NAME?sslmode=require"
-)
+if ! has DATABASE_URL; then
+  # A previous run may have created the database before it could configure the web app.
+  if [ -z "$DB_PASSWORD" ] && [ -r "$DB_CREDENTIALS_FILE" ]; then
+    read -r saved_host saved_user saved_password saved_db < "$DB_CREDENTIALS_FILE"
+    if [ "$saved_host" = "host=$DB_SERVER.postgres.database.azure.com" ] &&
+       [ "$saved_user" = "user=$DB_ADMIN" ] && [ "$saved_db" = "db=$DB_NAME" ] &&
+       [[ "$saved_password" == password=* ]]; then
+      DB_PASSWORD="${saved_password#password=}"
+    fi
+  fi
+  if [ -z "$DB_PASSWORD" ]; then
+    printf '   Password for PostgreSQL server %s (not shown): ' "$DB_SERVER"
+    read -rs DB_PASSWORD; echo
+    if [ -z "$DB_PASSWORD" ]; then
+      note "The database password is required to configure DATABASE_URL."
+      exit 1
+    fi
+  fi
+  DB_PASSWORD_URL="$(printf '%s' "$DB_PASSWORD" | python3 -c 'import sys; from urllib.parse import quote; print(quote(sys.stdin.read(), safe=""))')"
+  SETTINGS+=("DATABASE_URL=postgresql://$DB_ADMIN:$DB_PASSWORD_URL@$DB_SERVER.postgres.database.azure.com:5432/$DB_NAME?sslmode=require")
+fi
 has PHONE_HASH_SALT || SETTINGS+=("PHONE_HASH_SALT=$(rand 40)")
 has PHONE_ENCRYPTION_KEY || SETTINGS+=("PHONE_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')")
 has JOBS_API_KEY || SETTINGS+=("JOBS_API_KEY=$(rand 40)")

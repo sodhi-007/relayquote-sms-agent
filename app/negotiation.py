@@ -391,6 +391,7 @@ def _proposal_context(proposal: Proposal, message: str) -> dict[str, Any]:
     """What the classifier sees: the proposal as sent (with prices) and the client's reply."""
     draft = ProposalDraft.model_validate(proposal.draft)
     pricing = ProposalPricing.model_validate(proposal.pricing)
+    answers = {c.request_id: c.model_dump(exclude={"request_id"}) for c in draft.request_coverage}
     return {
         "proposal": {
             "version": proposal.version,
@@ -401,11 +402,12 @@ def _proposal_context(proposal: Proposal, message: str) -> dict[str, Any]:
             ],
             "requests": [
                 {"id": r.get("id"), "text": r.get("text"),
-                 "status": next((c.status for c in draft.request_coverage if c.request_id == r.get("id")), None)}
+                 **answers.get(r.get("id"), {"status": None})}
                 for r in proposal.requests or []
             ],
             "phase1_deliverables": draft.phase1_deliverables,
             "constraints": draft.constraints,
+            "assumptions": draft.assumptions,
             "prices": {
                 "phase1_build": _money(pricing.phase1_build_usd),
                 "all_phases_build": _money(pricing.total_build_usd),
@@ -432,10 +434,19 @@ def _answer_question(
     db: Session, conversation: Conversation, proposal: Proposal, question: str, intent: ProposalReplyIntent,
     context: dict[str, Any],
 ) -> EngineTurnResult:
-    allowed = str(context) + " " + question
+    allowed = str(context["proposal"]["prices"])
     answer = " ".join(intent.answer.split())
     if answer and not check_answer(answer, allowed):
-        return _reply(answer + ANSWER_SUFFIX, PROPOSAL_BUTTONS, llm_called=True)
+        # Replies are capped at 160 characters, or 320 with a link (format_sms_auto). Never cut an
+        # answer, since a truncated condition can reverse its meaning: send it whole when it fits,
+        # otherwise point to the proposal. A valid answer is never forwarded to the owner.
+        url = build_proposal_url(proposal)
+        for text in (answer + ANSWER_SUFFIX, answer):
+            if len(text) <= 160:
+                return _reply(text, PROPOSAL_BUTTONS, llm_called=True)
+        if len(f"{answer} {url}") <= 320:
+            return _reply(f"{answer} {url}", PROPOSAL_BUTTONS, llm_called=True)
+        return _reply(f"Good question. The full answer is in your proposal: {url}", PROPOSAL_BUTTONS, llm_called=True)
     notify_owner(
         db,
         f"Client question: {proposal.business_name or 'client'} ({proposal.ref} v{proposal.version})",

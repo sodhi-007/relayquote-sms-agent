@@ -139,7 +139,7 @@ body { font-family: "Helvetica Neue", Helvetica, Arial, "DejaVu Sans", sans-seri
 .page { max-width: 820px; margin: 0 auto; padding: 28px 22px 40px; }
 .cover { border-bottom: 3px solid #0f766e; padding-bottom: 14px; margin-bottom: 18px; }
 .brand { color: #0f766e; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; font-size: 9.5pt; }
-h1 { font-size: 21pt; margin: 6px 0 4px; }
+h1 { font-family: Georgia, "DejaVu Serif", serif; font-weight: 500; line-height: 1.15; color: #183a37; font-size: 26pt; margin: 6px 0 4px; }
 .meta { color: #475569; font-size: 9.5pt; }
 h2 { font-size: 13pt; margin: 22px 0 8px; color: #0f172a; border-left: 4px solid #0f766e; padding-left: 8px; }
 h3 { font-size: 11pt; margin: 0 0 4px; }
@@ -164,7 +164,31 @@ ul { margin: 4px 0 4px 18px; padding: 0; }
 .actions { margin: 0 0 16px; }
 .actions a { display: inline-block; background: #0f766e; color: #fff; text-decoration: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; }
 .disclaimer { margin-top: 26px; font-size: 8.5pt; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 8px; }
-@media print { .actions { display: none; } }
+.decision { display: table; width: 100%; margin: 14px 0; background: #eef6f3; border-left: 4px solid #0f766e; }
+.decision > div { display: table-cell; width: 50%; padding: 10px 14px; vertical-align: top; }
+.decision strong { display: block; font-size: 16pt; color: #183a37; }
+.scope { padding-left: 16px; border-left: 1px solid #b2ccc3; }
+.scope li { padding-bottom: 3px; }
+.requests td:first-child { width: 38%; }
+.requests td { overflow-wrap: anywhere; }
+.requests .tag { margin-bottom: 5px; }
+.uc p { margin: 4px 0; }
+h2, h3 { break-after: avoid; }
+thead { display: table-header-group; }
+@media screen and (max-width: 550px) {
+  .page { padding: 20px 12px; }
+  .decision > div { display: block; width: 100%; }
+  .requests td:first-child { width: 33%; }
+  td, th { padding: 5px; overflow-wrap: anywhere; }
+}
+@media print {
+  body { font-size: 10pt; line-height: 1.4; }
+  h2 { margin: 15px 0 6px; }
+  .box p { margin: 5px 0; }
+  .page { max-width: none; padding: 0; }
+  .actions { display: none; }
+  .decision { break-inside: avoid; }
+}
 """
 
 
@@ -211,7 +235,14 @@ def render_proposal_html(
             f"<div class='actions'><a href='{_e(build_proposal_url(proposal, cfg, pdf=True))}'>Download PDF</a></div>"
         )
 
-    parts.append(f"<h2>Summary</h2><p>{_e(draft.executive_summary)}</p>")
+    parts.append(
+        f"<h2>Recommendation</h2><p>{_e(draft.executive_summary)}</p>"
+        f"<div class='decision'><div>Phase 1 build &middot; {_e(pricing.currency)}"
+        f"<strong>{_money(pricing.phase1_build_usd)}</strong>One-time estimate</div>"
+        f"<div>Estimated running costs &middot; {_e(pricing.currency)}"
+        f"<strong>{_money(pricing.monthly_low_usd)} to {_money(pricing.monthly_high_usd)}</strong>Per month</div></div>"
+        f"<h2>Phase 1 deliverables</h2><div class='scope'>{_li(draft.phase1_deliverables)}</div>"
+    )
 
     audit = proposal.audit or {}
     changes = {str(c.get("id")): str(c.get("text") or "") for c in audit.get("requested_changes") or []}
@@ -252,18 +283,18 @@ def render_proposal_html(
             if cov.alternative:
                 handled += f"<br/><strong>Alternative:</strong> {_e(cov.alternative)}"
             rows.append(
-                f"<tr><td><strong>{_e(req.id)}</strong></td><td>{_e(req.text)}</td>"
-                f"<td><span class='tag {_e(cov.status)}'>{_e(STATUS_LABELS[cov.status])}</span></td><td>{handled}</td></tr>"
+                f"<tr><td><strong>{_e(req.id)}</strong><br/>{_e(req.text)}</td>"
+                f"<td><span class='tag {_e(cov.status)}'>{_e(STATUS_LABELS[cov.status])}</span><br/>{handled}</td></tr>"
             )
         parts.append(
-            "<h2>Your requests</h2><table><thead><tr><th>#</th><th>You asked for</th><th>Status</th>"
+            "<h2>Your requests</h2><table class='requests'><thead><tr><th>You asked for</th>"
             f"<th>How it is handled</th></tr></thead><tbody>{''.join(rows)}</tbody></table>"
         )
 
     parts.append("<h2>Proposed use cases</h2>")
-    for uc in draft.use_cases:
+    for uc in sorted(draft.use_cases, key=lambda item: item.phase):
         parts.append(
-            f"<div class='uc'><span class='phase'>PHASE {uc.phase}</span><h3>{_e(uc.ref)}. {_e(uc.name)}</h3>"
+            f"<div class='uc'><span class='phase'>{'PHASE 1' if uc.phase == 1 else 'OPTIONAL · PHASE 2'}</span><h3>{_e(uc.ref)}. {_e(uc.name)}</h3>"
             f"<p><strong>Problem it solves:</strong> {_e(uc.problem_solved)}</p>"
             f"<p><strong>How it works:</strong> {_e(uc.how_it_works)}</p>"
             f"<p class='muted'>Built with: {_e(', '.join(COMPONENT_LABELS.get(c, c) for c in uc.components))}"
@@ -302,10 +333,9 @@ def render_proposal_html(
     if draft.assumptions:
         parts.append(f"<h2>Assumptions</h2>{_li(draft.assumptions)}")
     parts.append(
-        f"<h2>Phase 1 deliverables</h2>{_li(draft.phase1_deliverables)}"
-        "<h2>Next steps</h2><p>To go ahead, tap <strong>Accept</strong> in WhatsApp (or reply \"Accept\"), "
+        "<h2>Next steps</h2><p>To go ahead, reply <strong>Accept</strong> in your chat, "
         "then reply <strong>CONFIRM</strong> to lock the Phase 1 scope. Angad will then send the contract. "
-        "Want something different? Tap <strong>Request changes</strong> and describe it, and you will get an "
+        "Want something different? Reply <strong>Request changes</strong> and describe it, and you will get an "
         "updated version.</p>"
     )
     if cfg.portfolio_url:
