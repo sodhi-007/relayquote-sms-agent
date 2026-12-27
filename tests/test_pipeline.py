@@ -320,6 +320,10 @@ def test_form_intake_produces_a_proposal(test_client: TestClient) -> None:
     assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
     pdf_text = "".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf.content)).pages)
     assert "R1" in pdf_text and "R2" in pdf_text and "Phase 1 subtotal" in pdf_text
+    for rendered in (page.text, pdf_text):
+        assert rendered.index("Phase 1 build") < rendered.index("Phase 1 deliverables") < rendered.index("Your requests")
+        assert rendered.index("Your requests") < rendered.index("Proposed use cases")
+        assert "Estimated running costs" in rendered
     assert test_client.get("/proposal/not-a-real-token").status_code == 404
 
     # Greetings get the link and the options, not a handoff

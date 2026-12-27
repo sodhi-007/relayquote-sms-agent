@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app import negotiation
 from app.db import Acceptance, Conversation, Handoff, Job, Message, Proposal, get_session_factory, utcnow
 from app.llm_client import LLMClient
 from app.proposal_checks import check_answer, validate_draft
@@ -144,13 +145,52 @@ def test_an_answer_with_an_invented_price_is_never_sent(
     test_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def pricey(self: LLMClient, context: dict) -> ProposalReplyIntent:
-        return ProposalReplyIntent(kind="question", answer="Training costs $999 extra and is 100% guaranteed.")
+        return ProposalReplyIntent(kind="question", answer="Training costs $999 extra.")
 
     monkeypatch.setattr(LLMClient, "classify_proposal_reply", pricey)
     phone = "+14165558006"
     _with_proposal(test_client, phone)
-    reply = _say(test_client, phone, "Is staff training included?")["reply"]
+    reply = _say(test_client, phone, "Does training cost $999 extra?")["reply"]
     assert "$999" not in reply and "passed it to Angad" in reply
+
+
+def test_followup_receives_conditions_and_keeps_a_long_answer_complete(
+    test_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    phone = "+15555558008"
+    _with_proposal(test_client, phone)
+    proposal = _proposals()[0]
+    expected = {c["request_id"]: c for c in proposal.draft["request_coverage"]}
+    answer = ("Direct booking depends on vendor access. Staff can review the suggested appointment "
+              "and enter it in the calendar until the vendor enables and verifies scheduling access.")
+
+    def classify(self: LLMClient, context: dict) -> ProposalReplyIntent:
+        for request in context["proposal"]["requests"]:
+            coverage = expected[request["id"]]
+            for field in ("explanation", "status", "alternative", "use_case_ref"):
+                assert request[field] == coverage[field]
+        return ProposalReplyIntent(kind="question", answer=answer)
+
+    monkeypatch.setattr(LLMClient, "classify_proposal_reply", classify)
+    reply = _say(test_client, phone, "Can it book directly?")["reply"]
+    assert answer in reply and f"/proposal/{proposal.token}" in reply and len(reply) <= 320
+
+
+def test_an_answer_too_long_for_a_reply_links_to_the_proposal_instead_of_being_forwarded(
+    test_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    phone = "+15555558009"
+    _with_proposal(test_client, phone)
+    proposal = _proposals()[0]
+    answer = ("Booking needs vendor access first, and staff confirm each slot until then. " * 5).strip()
+    assert 300 < len(answer) <= 400
+    monkeypatch.setattr(
+        LLMClient, "classify_proposal_reply",
+        lambda self, context: ProposalReplyIntent(kind="question", answer=answer),
+    )
+    reply = _say(test_client, phone, "Can it book directly?")["reply"]
+    assert f"/proposal/{proposal.token}" in reply and "..." not in reply
+    assert reply != negotiation.QUESTION_FORWARDED_REPLY  # no valid answer goes to an empty inbox
 
 
 def test_check_answer_allows_only_amounts_from_the_proposal() -> None:
@@ -158,6 +198,7 @@ def test_check_answer_allows_only_amounts_from_the_proposal() -> None:
     assert check_answer("Phase 1 is $5,200 one-time.", allowed) == []
     assert check_answer("It is about $12k overdue today.", allowed) == []
     assert "not in the proposal" in check_answer("Phase 2 is $3,000.", allowed)[0]
+    assert check_answer("It costs $5.", allowed)
     assert check_answer("", allowed) == ["The answer is empty."]
 
 

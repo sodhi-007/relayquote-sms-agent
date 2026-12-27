@@ -40,6 +40,7 @@ _MONEY_RE = re.compile(
 )
 _PROMISE_RE = re.compile(
     r"\bguarantee(?:s|d)?\b|\b100\s?%|\brisk[- ]free\b|\bzero (?:errors|mistakes|risk)\b"
+    r"|\bensur(?:e|es|ing) (?:correct|accurate|error[- ]free) (?:answers|responses|replies)\b"
     r"|\bnever (?:fails?|makes? mistakes|wrong)\b|\bperfect accuracy\b",
     re.IGNORECASE,
 )
@@ -60,6 +61,25 @@ _PRIVATE_HOSTING_RE = re.compile(
     r"|\bnever\s+leaves?\b|\b(?:must|should|cannot|can't|can\s?not)\s+(?:not\s+)?leave\b",
     re.IGNORECASE,
 )
+# A commitment to supply private hosting ("we will use private hosting"). Sentences that state
+# a requirement or an exclusion ("strict residency requires private hosting, which is not
+# included") are honest answers, not commitments. A Canadian region can use ordinary cloud hosting.
+_PRIVATE_COMMITMENT_RE = re.compile(
+    r"\b(?:using|uses|via|includes?|provides?|we will use|we'll use) (?:a )?"
+    r"(?:private (?:hosting|servers?|llm)|self[- ]hosted (?:model|server))\b", re.I
+)
+_EXCLUSION_RE = re.compile(
+    r"\bnot\b|n't\b|\bno\b|\bwithout\b|\boutside\b|\bexclud|\bseparate\b|\bout of scope\b|\bextra\b|\badditional\b",
+    re.I,
+)
+
+
+def _promises_private_hosting(text: str) -> bool:
+    return any(
+        _PRIVATE_COMMITMENT_RE.search(sentence) and not _EXCLUSION_RE.search(sentence)
+        for sentence in re.split(r"(?<=[.!?;])\s+", text)
+    )
+
 # When the AI answers one request twice, keep the more cautious answer.
 _CAUTION = {"covered": 0, "covered_with_constraint": 1, "not_feasible_now": 2}
 
@@ -256,8 +276,10 @@ def validate_draft(
                 f"{where} mentions the amount {invented[0]!r}; remove it. Prices are added separately, "
                 "and only figures the client stated may be quoted."
             )
+        if draft.sizing.hosting_mode == "cloud" and _promises_private_hosting(text):
+            errors.append(f"{where} promises private hosting outside the priced cloud scope. Describe the cloud prerequisite.")
         if _PROMISE_RE.search(text):
-            errors.append(f"{where} makes an absolute promise (e.g. 'guarantee', '100%'); reword it.")
+            errors.append(f"{where} uses an absolute promise phrase. Omit the phrase even if declining a request; describe the limitation or human review instead.")
         if not where.endswith(("executive_summary", "how_it_works")) and len(text) > MAX_TEXT_CHARS:
             errors.append(f"{where} must be at most {MAX_TEXT_CHARS} characters.")
 
@@ -270,8 +292,7 @@ MAX_ANSWER_CHARS = 400
 def check_answer(answer: str, allowed_text: str) -> list[str]:
     """Rules for the AI's answer to a client's question about their proposal.
 
-    ``allowed_text`` is the proposal (with its prices) plus what the client wrote: an amount may
-    be quoted only if it appears there.
+    Only currency amounts present in the supplied proposal pricing may be quoted.
     """
     errors: list[str] = []
     text = (answer or "").strip()
@@ -279,7 +300,9 @@ def check_answer(answer: str, allowed_text: str) -> list[str]:
         return ["The answer is empty."]
     if len(text) > MAX_ANSWER_CHARS:
         errors.append(f"The answer must be at most {MAX_ANSWER_CHARS} characters.")
-    invented = _invented_amounts(text, allowed_text)
+    quoted = [m.group(0).rstrip(".,") for m in _MONEY_RE.finditer(text)]
+    allowed = {_compact(m.group(0).rstrip(".,")) for m in _MONEY_RE.finditer(allowed_text)}
+    invented = [amount for amount in quoted if _compact(amount) not in allowed]
     if invented:
         errors.append(f"The answer mentions the amount {invented[0]!r}, which is not in the proposal.")
     if _PROMISE_RE.search(text):
