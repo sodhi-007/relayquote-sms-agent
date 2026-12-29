@@ -38,7 +38,7 @@ OpenAI API (`LLM_PROVIDER=openai`): `OPENAI_MODEL=gpt-4o-mini` for chat turns,
 | Admin view (`/admin/proposals`, HTTP Basic, `ADMIN_API_KEY`) | `app/admin.py` |
 | Settings (all env vars) | `app/config.py`, documented in `.env.example` and README |
 | Catalog and fee tables | `knowledge_base/` |
-| Azure deploy | `.github/workflows/deploy-azure.yml` (Container Apps, set up by `scripts/github_deploy_setup.sh`), `scripts/azure_setup.sh` (App Service alternative) |
+| Azure deploy | `.github/workflows/deploy-azure.yml` (Container Apps, set up by `scripts/github_deploy_setup.sh`), `scripts/azure_setup.sh` (App Service alternative), `scripts/whatsapp_setup.sh` (WhatsApp keys for the Container App) |
 
 ## Commands
 
