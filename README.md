@@ -19,7 +19,7 @@ A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a 
 | Health check | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/health |
 | Azure portal | https://portal.azure.com → subscription **Azure for Students** → resource group `angad-ai` → Container App `angad-ai-web` |
 
-**Status (29 December 2026).** WhatsApp is built but not connected yet, so the web chat is the live channel. The live site still runs the build from before the proposal-format update (PR #8); the new proposal layout and its two bug fixes go live with the next deploy.
+**Status (29 December 2026).** WhatsApp is built but not connected yet, so the web chat is the live channel. The live site runs the latest `main`, and every merge to `main` deploys automatically.
 
 What's done:
 
@@ -28,13 +28,12 @@ What's done:
 3. **Automatic proposal:** use cases, an answer to every request, prices from code, a web page and PDF, and quality checks.
 4. **Negotiation:** questions, change requests with new versions, accept plus CONFIRM to lock the scope, and reject.
 5. **Follow-ups:** reminders, archiving after 14 days, and the admin view.
-6. **Deployment:** live on Azure (Container App plus Postgres), web chat open to the public with rate limits, and the real OpenAI models.
+6. **Deployment:** live on Azure (Container App plus Postgres), web chat open to the public with rate limits, the real OpenAI models, and automatic deploys on every merge to `main`.
 
 What's left:
 
 - **WhatsApp:** create a Meta developer account, connect a number, and get the reminder message template approved.
 - **Email alerts to the owner:** SMTP setup.
-- **Automatic deploys:** run the one-time setup in [Deploying to Azure](#deploying-to-azure), then deploy.
 - Refining proposal quality and the final scope-agreement document.
 
 ### Live architecture
@@ -73,7 +72,7 @@ flowchart TB
     worker -.->|"alerts"| smtp
     actions -->|"push image"| ghcr
     ghcr -->|"pull image"| ca
-    actions -.->|"deploy new revision (OIDC)"| ca
+    actions -->|"deploy new revision (OIDC)"| ca
 ```
 
 Solid lines are live. Dotted lines are built but not connected yet. Phone numbers never reach the AI provider.
