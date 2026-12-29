@@ -7,8 +7,76 @@ A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a 
 **Build status:** Phases 0-4 are built: foundations, intake, automatic proposal, negotiation (scope lock, rejection), and follow-ups with archiving and an admin view. Going live needs the owner items listed under the [Roadmap](#roadmap).
 
 - **GitHub Repository:** https://github.com/sodhi-007/relayquote-sms-agent
-- **Hosting:** The Azure pilot uses Azure Container Apps and Azure Database for PostgreSQL in Canada Central. GitHub Actions builds the Docker image on merges to `main`. See [Deploying to Azure](#deploying-to-azure).
+- **Hosting:** The Azure pilot uses Azure Container Apps and Azure Database for PostgreSQL in Canada Central. Every merge to `main` runs the tests, builds the Docker image and deploys it to the Container App. See [Deploying to Azure](#deploying-to-azure).
 - **Automated Eval Scorecard:** [`evals/REPORT.md`](./evals/REPORT.md)
+
+### Live pilot
+
+| What | Link |
+| --- | --- |
+| Client chat | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/chat |
+| Admin view | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/admin/proposals |
+| Health check | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/health |
+| Azure portal | https://portal.azure.com → subscription **Azure for Students** → resource group `angad-ai` → Container App `angad-ai-web` |
+
+**Status (29 December 2026).** WhatsApp is built but not connected yet, so the web chat is the live channel. The live site still runs the build from before the proposal-format update (PR #8); the new proposal layout and its two bug fixes go live with the next deploy.
+
+What's done:
+
+1. **Foundations:** database migrations, background jobs with retries, and the "stop all messages" kill switch.
+2. **Intake:** chat, web form, Excel template and file upload, with the AI pulling out the business details and asking for anything missing.
+3. **Automatic proposal:** use cases, an answer to every request, prices from code, a web page and PDF, and quality checks.
+4. **Negotiation:** questions, change requests with new versions, accept plus CONFIRM to lock the scope, and reject.
+5. **Follow-ups:** reminders, archiving after 14 days, and the admin view.
+6. **Deployment:** live on Azure (Container App plus Postgres), web chat open to the public with rate limits, and the real OpenAI models.
+
+What's left:
+
+- **WhatsApp:** create a Meta developer account, connect a number, and get the reminder message template approved.
+- **Email alerts to the owner:** SMTP setup.
+- **Automatic deploys:** run the one-time setup in [Deploying to Azure](#deploying-to-azure), then deploy.
+- Refining proposal quality and the final scope-agreement document.
+
+### Live architecture
+
+```mermaid
+flowchart TB
+    client(["Client<br/>web browser"])
+    owner(["Owner<br/>web browser"])
+    meta["Meta WhatsApp Cloud API<br/>(built, not connected yet)"]
+
+    subgraph gh["GitHub"]
+        actions["GitHub Actions<br/>tests, evals, image build"]
+        ghcr[("GHCR<br/>Docker image")]
+    end
+
+    subgraph azure["Azure for Students · resource group angad-ai · Canada Central"]
+        subgraph ca["Container App: angad-ai-web (1 replica, port 8000)"]
+            api["FastAPI web app<br/>/chat · /intake · /proposal page + PDF<br/>/admin/proposals · /webhooks/whatsapp"]
+            worker["Background worker<br/>proposal agent, checks, pricing in code,<br/>PDF rendering, follow-ups"]
+            api -->|"queue job"| worker
+        end
+        db[("Azure Database for PostgreSQL<br/>conversations, proposals, jobs")]
+    end
+
+    openai["OpenAI API<br/>gpt-4o-mini: chat · gpt-4o: proposals"]
+    smtp["Email alerts to the owner<br/>(SMTP, not set up yet)"]
+
+    client -->|"HTTPS"| api
+    owner -->|"HTTPS"| api
+    client -.->|"WhatsApp"| meta
+    meta -.->|"HTTPS webhook"| api
+    api <-->|"SQL"| db
+    worker <-->|"SQL"| db
+    api -->|"HTTPS"| openai
+    worker -->|"HTTPS"| openai
+    worker -.->|"alerts"| smtp
+    actions -->|"push image"| ghcr
+    ghcr -->|"pull image"| ca
+    actions -.->|"deploy new revision (OIDC)"| ca
+```
+
+Solid lines are live. Dotted lines are built but not connected yet. Phone numbers never reach the AI provider.
 
 ---
 
@@ -22,11 +90,11 @@ stateDiagram-v2
     [*] --> INITIAL_CONTACT: First message
     INITIAL_CONTACT --> AWAITING_INTAKE: Greeting + /intake/{token} form + template.xlsx
     INITIAL_CONTACT --> DRAFTING: Detailed first message or file with everything needed
-    AWAITING_INTAKE --> AWAITING_INTAKE: Short reply -> reminder; partial intake -> "still need ..."
+    AWAITING_INTAKE --> AWAITING_INTAKE: Short reply -> reminder, partial intake -> "still need ..."
     AWAITING_INTAKE --> DRAFTING: Complete form, file or chat intake -> "within 30 minutes" + draft_proposal job
     DRAFTING --> PROPOSAL_SENT: Proposal agent -> PDF + summary + Accept / Request changes / Not interested
     DRAFTING --> HANDED_OFF: No valid proposal by the 25-minute deadline -> client told, Angad emailed
-    PROPOSAL_SENT --> PROPOSAL_SENT: Greeting -> options; question -> checked answer from the proposal
+    PROPOSAL_SENT --> PROPOSAL_SENT: Greeting -> options, question -> checked answer from the proposal
     PROPOSAL_SENT --> REVISING: Change request -> revise_proposal job
     REVISING --> PROPOSAL_SENT: Version n+1 sent (the old version is marked superseded)
     REVISING --> HANDED_OFF: No valid revision by the deadline, or version limit reached
@@ -197,8 +265,8 @@ relayquote-sms-agent/
 │   ├── cases.json                 # 33 automated end-to-end scenarios
 │   ├── run_evals.py               # Deterministic + optional LLM-as-a-judge runner
 │   └── REPORT.md                  # Auto-generated scorecard
-├── Dockerfile                     # python:3.12-slim container, deployed to Azure App Service
-├── .github/workflows/deploy-azure.yml  # tests -> image on ghcr.io -> Azure App Service
+├── Dockerfile                     # python:3.12-slim container, deployed to Azure Container Apps
+├── .github/workflows/deploy-azure.yml  # tests -> image on ghcr.io -> Azure Container Apps
 ├── scripts/azure_setup.sh         # one-time Azure setup (run it yourself; generates the secrets)
 ├── docker-compose.yml             # Local PostgreSQL 16
 └── pyproject.toml
@@ -301,7 +369,15 @@ Slow work (reading WhatsApp files, drafting and revising proposals, owner emails
 
 The pilot runs in the **Azure for Students** subscription, in resource group `angad-ai`. Container App `angad-ai-web` uses one Consumption replica so the in-process proposal worker can keep running. It listens on port 8000 and checks `/health` against PostgreSQL. Credentials are Container Apps secrets referenced from the revision's environment variables. The pilot runs the real AI (`MOCK_LLM=false`); set it to `true` on a new revision for a free smoke test.
 
-The workflow builds a commit-tagged image in GHCR. To deploy a newer image to the pilot, create a revision of `angad-ai-web` with the new image and verify `/health`. The workflow's automatic deploy step targets App Service only, so it is skipped for the Container App: deploy a new image to the pilot by hand until the workflow is switched to Container Apps.
+**Automatic deploys.** On every merge to `main` the workflow runs the tests and evals, pushes the image to GHCR, creates a new revision of `angad-ai-web` with that exact image (pinned by digest), waits until the revision is serving and checks `/health`. Only the image changes; environment variables, secrets and scale stay as they are. Database migrations run on startup.
+
+GitHub signs in to Azure without a stored password: a user-assigned managed identity, `angad-ai-github-deploy` in `angad-ai`, trusts this repo's `production` environment through OIDC and has Contributor on that resource group only. Set it up once (after `az login` and `gh auth login`):
+
+```bash
+bash scripts/github_deploy_setup.sh
+```
+
+The script refuses any subscription other than Azure for Students. It sets the secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` and the variables `AZURE_RESOURCE_GROUP`, `AZURE_CONTAINERAPP_URL` and `AZURE_CONTAINERAPP_NAME`. The deploy job is skipped while `AZURE_CONTAINERAPP_NAME` is unset. To deploy without a merge: `gh workflow run deploy-azure.yml`. To roll back, activate the previous revision under **Container App → Revisions** in the portal.
 
 #### App Service deployment
 
@@ -328,7 +404,7 @@ The AI runs on **OpenAI with your own API key** (prepaid credit). Azure OpenAI i
 4. Open `https://<your-app>.azurewebsites.net/health` (the first start takes a few minutes). Then turn on the real AI:
    `az webapp config appsettings set -g angad-ai -n <your-app> --settings MOCK_LLM=false`
 
-**After that, every merge to `main` deploys itself**: tests and evals run, the image is built and pushed, App Service switches to it, and the health check must pass. Database migrations run on startup.
+**After that, every merge to `main` also deploys to App Service**: tests and evals run, the image is built and pushed, App Service switches to it, and the health check must pass. Database migrations run on startup.
 
 Useful commands: `az webapp log tail -g angad-ai -n <your-app>` (live logs), `az webapp restart -g angad-ai -n <your-app>`, and the app settings under **App Service → Settings → Environment variables** in the portal. To use Azure OpenAI instead of OpenAI (on a subscription with quota), run `AI_PROVIDER=azure_openai bash scripts/azure_setup.sh`; if a model deployment fails for quota reasons, add another region, e.g. `AI_LOCATION=eastus`.
 

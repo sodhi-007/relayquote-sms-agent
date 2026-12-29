@@ -1,10 +1,19 @@
 # Every push to main: run the tests, build the Docker image, publish it to GitHub's container
-# registry (ghcr.io), then deploy that exact image to Azure App Service.
+# registry (ghcr.io), then deploy that exact image (pinned by digest) to Azure. Each deploy job
+# runs only when its settings exist (GitHub -> Settings -> Secrets and variables -> Actions).
 #
-# Repository settings this needs (GitHub -> Settings -> Secrets and variables -> Actions):
+# Azure Container Apps (the pilot; scripts/github_deploy_setup.sh sets all of these):
+#   variable AZURE_CONTAINERAPP_NAME   the Container App name (deploy is skipped while unset)
+#   variable AZURE_RESOURCE_GROUP      its resource group
+#   variable AZURE_CONTAINERAPP_URL    https://<app>.<env>.<region>.azurecontainerapps.io (health check)
+#   secret   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+#            a managed identity that trusts this repo's "production" environment through OIDC,
+#            so no Azure password is stored in GitHub
+#
+# Azure App Service (alternative; scripts/azure_setup.sh sets these):
 #   variable AZURE_WEBAPP_NAME             the App Service name (deploy is skipped while unset)
 #   variable AZURE_WEBAPP_URL              optional, e.g. https://<app>.azurewebsites.net (health check)
-#   secret   AZURE_WEBAPP_PUBLISH_PROFILE  the app's publish profile (Azure portal -> app -> Download publish profile)
+#   secret   AZURE_WEBAPP_PUBLISH_PROFILE  the app's publish profile
 name: Test, build and deploy to Azure
 
 on:
@@ -46,22 +55,71 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.name.outputs.image }}
+      digest_image: ${{ steps.name.outputs.repo }}@${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
       - id: name
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "repo=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - id: push
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: ${{ steps.name.outputs.image }}
 
-  deploy:
+  deploy-containerapp:
+    needs: build
+    if: vars.AZURE_CONTAINERAPP_NAME != ''
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write   # lets azure/login exchange GitHub's OIDC token for an Azure token
+      contents: read
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy the new image as a new revision
+        # Only the image changes: environment variables, secrets, scale and ingress are kept.
+        run: |
+          az containerapp update \
+            --name "${{ vars.AZURE_CONTAINERAPP_NAME }}" \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --image "${{ needs.build.outputs.digest_image }}" \
+            --output none
+      - name: Wait until the new revision is serving
+        # /health alone could be answered by the old revision while the new one starts.
+        run: |
+          for i in $(seq 1 30); do
+            state=$(az containerapp show --name "${{ vars.AZURE_CONTAINERAPP_NAME }}" \
+              --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+              --query "[properties.latestRevisionName, properties.latestReadyRevisionName, properties.template.containers[0].image]" -o tsv | tr '\n' ' ')
+            set -- $state
+            if [ "$1" = "$2" ] && [ "$3" = "${{ needs.build.outputs.digest_image }}" ]; then echo "Serving $1"; exit 0; fi
+            sleep 10
+          done
+          echo "The new revision did not become ready within 5 minutes" >&2
+          exit 1
+      - name: Health check
+        if: vars.AZURE_CONTAINERAPP_URL != ''
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS "${{ vars.AZURE_CONTAINERAPP_URL }}/health"; then exit 0; fi
+            sleep 10
+          done
+          echo "The app did not report healthy within 5 minutes" >&2
+          exit 1
+
+  deploy-webapp:
     needs: build
     if: vars.AZURE_WEBAPP_NAME != ''
     runs-on: ubuntu-latest
