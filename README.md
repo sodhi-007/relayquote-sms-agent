@@ -369,7 +369,7 @@ Slow work (reading WhatsApp files, drafting and revising proposals, owner emails
 
 The pilot runs in the **Azure for Students** subscription, in resource group `angad-ai`. Container App `angad-ai-web` uses one Consumption replica so the in-process proposal worker can keep running. It listens on port 8000 and checks `/health` against PostgreSQL. Credentials are Container Apps secrets referenced from the revision's environment variables. The pilot runs the real AI (`MOCK_LLM=false`); set it to `true` on a new revision for a free smoke test.
 
-**Automatic deploys.** On every merge to `main` the workflow runs the tests and evals, pushes the image to GHCR, creates a new revision of `angad-ai-web` with that exact image (pinned by digest), waits until the revision is serving and checks `/health`. Only the image changes; environment variables, secrets and scale stay as they are. Database migrations run on startup.
+**Automatic deploys.** On every merge to `main` the workflow runs the tests and evals, pushes the image to GHCR, creates a new revision of `angad-ai-web` (named `run-<run number>-<attempt>`) with that exact image (pinned by digest), waits until that revision is healthy and takes all traffic, and checks `/health`. Only the image changes; environment variables, secrets and scale stay as they are. Database migrations run on startup.
 
 GitHub signs in to Azure without a stored password: a user-assigned managed identity, `angad-ai-github-deploy` in `angad-ai`, trusts this repo's `production` environment through OIDC and has Contributor on that resource group only. Set it up once (after `az login` and `gh auth login`):
 
