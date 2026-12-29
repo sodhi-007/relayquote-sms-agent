@@ -40,16 +40,10 @@ What's left:
 ### Live architecture
 
 ```mermaid
-flowchart LR
-    client(["Client"])
-    owner(["Owner"])
-    browser["Web browser"]
-
-    subgraph ext["External services"]
-        meta["Meta WhatsApp Cloud API<br/>(built, not connected yet)"]
-        openai["OpenAI API<br/>gpt-4o-mini: chat<br/>gpt-4o: proposals"]
-        smtp["Email (SMTP)<br/>(not set up yet)"]
-    end
+flowchart TB
+    client(["Client<br/>web browser"])
+    owner(["Owner<br/>web browser"])
+    meta["Meta WhatsApp Cloud API<br/>(built, not connected yet)"]
 
     subgraph gh["GitHub"]
         actions["GitHub Actions<br/>tests, evals, image build"]
@@ -58,16 +52,18 @@ flowchart LR
 
     subgraph azure["Azure for Students · resource group angad-ai · Canada Central"]
         subgraph ca["Container App: angad-ai-web (1 replica, port 8000)"]
-            api["FastAPI<br/>/chat · /intake · /proposal page + PDF<br/>/admin/proposals · /webhooks/whatsapp"]
+            api["FastAPI web app<br/>/chat · /intake · /proposal page + PDF<br/>/admin/proposals · /webhooks/whatsapp"]
             worker["Background worker<br/>proposal agent, checks, pricing in code,<br/>PDF rendering, follow-ups"]
             api -->|"queue job"| worker
         end
         db[("Azure Database for PostgreSQL<br/>conversations, proposals, jobs")]
     end
 
-    client --> browser
-    owner --> browser
-    browser <-->|"HTTPS"| api
+    openai["OpenAI API<br/>gpt-4o-mini: chat · gpt-4o: proposals"]
+    smtp["Email alerts to the owner<br/>(SMTP, not set up yet)"]
+
+    client -->|"HTTPS"| api
+    owner -->|"HTTPS"| api
     client -.->|"WhatsApp"| meta
     meta -.->|"HTTPS webhook"| api
     api <-->|"SQL"| db
@@ -75,10 +71,9 @@ flowchart LR
     api -->|"HTTPS"| openai
     worker -->|"HTTPS"| openai
     worker -.->|"alerts"| smtp
-    smtp -.-> owner
     actions -->|"push image"| ghcr
-    actions -.->|"deploy new revision (OIDC)"| ca
     ghcr -->|"pull image"| ca
+    actions -.->|"deploy new revision (OIDC)"| ca
 ```
 
 Solid lines are live. Dotted lines are built but not connected yet. Phone numbers never reach the AI provider.
@@ -95,11 +90,11 @@ stateDiagram-v2
     [*] --> INITIAL_CONTACT: First message
     INITIAL_CONTACT --> AWAITING_INTAKE: Greeting + /intake/{token} form + template.xlsx
     INITIAL_CONTACT --> DRAFTING: Detailed first message or file with everything needed
-    AWAITING_INTAKE --> AWAITING_INTAKE: Short reply -> reminder; partial intake -> "still need ..."
+    AWAITING_INTAKE --> AWAITING_INTAKE: Short reply -> reminder, partial intake -> "still need ..."
     AWAITING_INTAKE --> DRAFTING: Complete form, file or chat intake -> "within 30 minutes" + draft_proposal job
     DRAFTING --> PROPOSAL_SENT: Proposal agent -> PDF + summary + Accept / Request changes / Not interested
     DRAFTING --> HANDED_OFF: No valid proposal by the 25-minute deadline -> client told, Angad emailed
-    PROPOSAL_SENT --> PROPOSAL_SENT: Greeting -> options; question -> checked answer from the proposal
+    PROPOSAL_SENT --> PROPOSAL_SENT: Greeting -> options, question -> checked answer from the proposal
     PROPOSAL_SENT --> REVISING: Change request -> revise_proposal job
     REVISING --> PROPOSAL_SENT: Version n+1 sent (the old version is marked superseded)
     REVISING --> HANDED_OFF: No valid revision by the deadline, or version limit reached
