@@ -42,14 +42,24 @@ client_id=$(az identity show -n "$IDENTITY" -g "$RG" --query clientId -o tsv)
 principal_id=$(az identity show -n "$IDENTITY" -g "$RG" --query principalId -o tsv)
 
 echo "Trust GitHub deploys from $REPO (environment: $ENVIRONMENT)"
-subject="repo:${REPO}:environment:${ENVIRONMENT}"
-if [ -z "$(az identity federated-credential list --identity-name "$IDENTITY" -g "$RG" \
-      --query "[?subject=='${subject}'].name" -o tsv)" ]; then
-  az identity federated-credential create --name github-production \
-    --identity-name "$IDENTITY" -g "$RG" \
-    --issuer https://token.actions.githubusercontent.com \
-    --subject "$subject" --audiences api://AzureADTokenExchange -o none
-fi
+# GitHub presents one of two subject formats, depending on the repository: the classic
+# "repo:owner/name:..." or the newer one with immutable IDs, "repo:owner@id/name@id:...".
+# Azure needs an exact match, so register both.
+repo_ids=$(gh api "repos/${REPO}" --jq '"\(.owner.id) \(.id)"')
+owner_id=${repo_ids% *}
+repo_id=${repo_ids#* }
+trust_subject() {  # <credential name> <subject>
+  if [ -z "$(az identity federated-credential list --identity-name "$IDENTITY" -g "$RG" \
+        --query "[?subject=='$2'].name" -o tsv)" ]; then
+    az identity federated-credential create --name "$1" \
+      --identity-name "$IDENTITY" -g "$RG" \
+      --issuer https://token.actions.githubusercontent.com \
+      --subject "$2" --audiences api://AzureADTokenExchange -o none
+  fi
+}
+trust_subject github-production "repo:${REPO}:environment:${ENVIRONMENT}"
+trust_subject github-production-ids \
+  "repo:${REPO%/*}@${owner_id}/${REPO#*/}@${repo_id}:environment:${ENVIRONMENT}"
 
 echo "Contributor on resource group $RG only"
 rg_scope="/subscriptions/${subscription_id}/resourceGroups/${RG}"

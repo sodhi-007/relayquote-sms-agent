@@ -21,7 +21,8 @@ esac
 """
 
 GH_STUB = """#!/bin/bash
-if [ "$1 $2" = "secret set" ]; then printf 'gh %s stdin=%s\\n' "$*" "$(cat)" >> "$TEST_TRACE"
+if [ "$1" = "api" ]; then printf 'gh %s\\n' "$*" >> "$TEST_TRACE"; printf '1001 2002\\n'
+elif [ "$1 $2" = "secret set" ]; then printf 'gh %s stdin=%s\\n' "$*" "$(cat)" >> "$TEST_TRACE"
 else printf 'gh %s\\n' "$*" >> "$TEST_TRACE"; fi
 """
 
@@ -58,6 +59,8 @@ def test_sets_up_oidc_identity_scoped_to_the_resource_group(tmp_path: Path) -> N
 
     assert "az identity create -n angad-ai-github-deploy -g angad-ai -l canadacentral -o none" in commands
     assert "--subject repo:example-owner/example-repo:environment:production" in joined
+    # GitHub may present the newer subject with immutable owner and repo IDs, so both are trusted.
+    assert "--subject repo:example-owner@1001/example-repo@2002:environment:production" in joined
     assert "--issuer https://token.actions.githubusercontent.com" in joined
     role = next(line for line in commands if line.startswith("az role assignment create"))
     assert "--role Contributor" in role
