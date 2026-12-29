@@ -10,6 +10,79 @@ A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a 
 - **Hosting:** The Azure pilot uses Azure Container Apps and Azure Database for PostgreSQL in Canada Central. Every merge to `main` runs the tests, builds the Docker image and deploys it to the Container App. See [Deploying to Azure](#deploying-to-azure).
 - **Automated Eval Scorecard:** [`evals/REPORT.md`](./evals/REPORT.md)
 
+### Live pilot
+
+| What | Link |
+| --- | --- |
+| Client chat | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/chat |
+| Admin view | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/admin/proposals |
+| Health check | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/health |
+| Azure portal | https://portal.azure.com → subscription **Azure for Students** → resource group `angad-ai` → Container App `angad-ai-web` |
+
+**Status (29 December 2026).** WhatsApp is built but not connected yet, so the web chat is the live channel. The live site still runs the build from before the proposal-format update (PR #8); the new proposal layout and its two bug fixes go live with the next deploy.
+
+What's done:
+
+1. **Foundations:** database migrations, background jobs with retries, and the "stop all messages" kill switch.
+2. **Intake:** chat, web form, Excel template and file upload, with the AI pulling out the business details and asking for anything missing.
+3. **Automatic proposal:** use cases, an answer to every request, prices from code, a web page and PDF, and quality checks.
+4. **Negotiation:** questions, change requests with new versions, accept plus CONFIRM to lock the scope, and reject.
+5. **Follow-ups:** reminders, archiving after 14 days, and the admin view.
+6. **Deployment:** live on Azure (Container App plus Postgres), web chat open to the public with rate limits, and the real OpenAI models.
+
+What's left:
+
+- **WhatsApp:** create a Meta developer account, connect a number, and get the reminder message template approved.
+- **Email alerts to the owner:** SMTP setup.
+- **Automatic deploys:** run the one-time setup in [Deploying to Azure](#deploying-to-azure), then deploy.
+- Refining proposal quality and the final scope-agreement document.
+
+### Live architecture
+
+```mermaid
+flowchart LR
+    client(["Client"])
+    owner(["Owner"])
+    browser["Web browser"]
+
+    subgraph ext["External services"]
+        meta["Meta WhatsApp Cloud API<br/>(built, not connected yet)"]
+        openai["OpenAI API<br/>gpt-4o-mini: chat<br/>gpt-4o: proposals"]
+        smtp["Email (SMTP)<br/>(not set up yet)"]
+    end
+
+    subgraph gh["GitHub"]
+        actions["GitHub Actions<br/>tests, evals, image build"]
+        ghcr[("GHCR<br/>Docker image")]
+    end
+
+    subgraph azure["Azure for Students · resource group angad-ai · Canada Central"]
+        subgraph ca["Container App: angad-ai-web (1 replica, port 8000)"]
+            api["FastAPI<br/>/chat · /intake · /proposal page + PDF<br/>/admin/proposals · /webhooks/whatsapp"]
+            worker["Background worker<br/>proposal agent, checks, pricing in code,<br/>PDF rendering, follow-ups"]
+            api -->|"queue job"| worker
+        end
+        db[("Azure Database for PostgreSQL<br/>conversations, proposals, jobs")]
+    end
+
+    client --> browser
+    owner --> browser
+    browser <-->|"HTTPS"| api
+    client -.->|"WhatsApp"| meta
+    meta -.->|"HTTPS webhook"| api
+    api <-->|"SQL"| db
+    worker <-->|"SQL"| db
+    api -->|"HTTPS"| openai
+    worker -->|"HTTPS"| openai
+    worker -.->|"alerts"| smtp
+    smtp -.-> owner
+    actions -->|"push image"| ghcr
+    actions -.->|"deploy new revision (OIDC)"| ca
+    ghcr -->|"pull image"| ca
+```
+
+Solid lines are live. Dotted lines are built but not connected yet. Phone numbers never reach the AI provider.
+
 ---
 
 ## Core Architecture
