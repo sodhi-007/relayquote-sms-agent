@@ -19,7 +19,7 @@ A prospect messages in on WhatsApp, the live web chat, or Twilio SMS and gets a 
 | Health check | https://angad-ai-web.yellowwater-2ed9c43f.canadacentral.azurecontainerapps.io/health |
 | Azure portal | https://portal.azure.com → subscription **Azure for Students** → resource group `angad-ai` → Container App `angad-ai-web` |
 
-**Status (29 December 2026).** WhatsApp is built but not connected yet, so the web chat is the live channel. The live site still runs the build from before the proposal-format update (PR #8); the new proposal layout and its two bug fixes go live with the next deploy.
+**Status (29 December 2026).** WhatsApp is built but not connected yet, so the web chat is the live channel. The live site runs the latest `main`, and every merge to `main` deploys automatically.
 
 What's done:
 
@@ -28,13 +28,12 @@ What's done:
 3. **Automatic proposal:** use cases, an answer to every request, prices from code, a web page and PDF, and quality checks.
 4. **Negotiation:** questions, change requests with new versions, accept plus CONFIRM to lock the scope, and reject.
 5. **Follow-ups:** reminders, archiving after 14 days, and the admin view.
-6. **Deployment:** live on Azure (Container App plus Postgres), web chat open to the public with rate limits, and the real OpenAI models.
+6. **Deployment:** live on Azure (Container App plus Postgres), web chat open to the public with rate limits, the real OpenAI models, and automatic deploys on every merge to `main`.
 
 What's left:
 
 - **WhatsApp:** create a Meta developer account, connect a number, and get the reminder message template approved.
 - **Email alerts to the owner:** SMTP setup.
-- **Automatic deploys:** run the one-time setup in [Deploying to Azure](#deploying-to-azure), then deploy.
 - Refining proposal quality and the final scope-agreement document.
 
 ### Live architecture
@@ -73,7 +72,7 @@ flowchart TB
     worker -.->|"alerts"| smtp
     actions -->|"push image"| ghcr
     ghcr -->|"pull image"| ca
-    actions -.->|"deploy new revision (OIDC)"| ca
+    actions -->|"deploy new revision (OIDC)"| ca
 ```
 
 Solid lines are live. Dotted lines are built but not connected yet. Phone numbers never reach the AI provider.
@@ -369,7 +368,7 @@ Slow work (reading WhatsApp files, drafting and revising proposals, owner emails
 
 The pilot runs in the **Azure for Students** subscription, in resource group `angad-ai`. Container App `angad-ai-web` uses one Consumption replica so the in-process proposal worker can keep running. It listens on port 8000 and checks `/health` against PostgreSQL. Credentials are Container Apps secrets referenced from the revision's environment variables. The pilot runs the real AI (`MOCK_LLM=false`); set it to `true` on a new revision for a free smoke test.
 
-**Automatic deploys.** On every merge to `main` the workflow runs the tests and evals, pushes the image to GHCR, creates a new revision of `angad-ai-web` (named `run-<run number>-<attempt>`) with that exact image (pinned by digest), waits until that revision is healthy and takes all traffic, and checks `/health`. Only the image changes; environment variables, secrets and scale stay as they are. Database migrations run on startup.
+**Automatic deploys.** On every merge to `main` the workflow runs the tests and evals, pushes the image to GHCR, creates a new revision of `angad-ai-web` with that exact image (pinned by digest), waits until the app's latest revision is healthy, takes all traffic and runs that image, and checks `/health`. Only the image changes; environment variables, secrets and scale stay as they are. Database migrations run on startup.
 
 GitHub signs in to Azure without a stored password: a user-assigned managed identity, `angad-ai-github-deploy` in `angad-ai`, trusts this repo's `production` environment through OIDC and has Contributor on that resource group only. Set it up once (after `az login` and `gh auth login`):
 

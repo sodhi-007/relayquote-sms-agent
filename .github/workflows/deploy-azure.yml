@@ -90,28 +90,31 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Deploy the new image as a new revision
         # Only the image changes: environment variables, secrets, scale and ingress are kept.
-        # The run-unique suffix names the revision, so the next step can wait for exactly it.
         run: |
           az containerapp update \
             --name "${{ vars.AZURE_CONTAINERAPP_NAME }}" \
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
             --image "${{ needs.build.outputs.digest_image }}" \
-            --revision-suffix "run-${{ github.run_number }}-${{ github.run_attempt }}" \
             --output none
-      - name: Wait until the new revision is serving
-        # /health alone could be answered by the old revision while the new one starts. In
-        # single-revision mode the new revision takes all traffic only once it is healthy.
+      - name: Wait until the new image is serving
+        # /health alone could be answered by the old revision while the new one starts. The
+        # app's latest revision must be healthy, take all traffic and run exactly this image.
+        # Revision names are not used: this app keeps one revision name across deploys.
         run: |
-          revision="${{ vars.AZURE_CONTAINERAPP_NAME }}--run-${{ github.run_number }}-${{ github.run_attempt }}"
+          app="${{ vars.AZURE_CONTAINERAPP_NAME }}"
+          group="${{ vars.AZURE_RESOURCE_GROUP }}"
           for i in $(seq 1 30); do
-            state=$(az containerapp revision show --name "${{ vars.AZURE_CONTAINERAPP_NAME }}" \
-              --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" --revision "$revision" \
-              --query "[properties.healthState, properties.trafficWeight, properties.runningState]" -o tsv 2>/dev/null | tr '\n' ' ') || true
+            revision=$(az containerapp show --name "$app" --resource-group "$group" \
+              --query properties.latestRevisionName -o tsv 2>/dev/null) || true
+            state=$(az containerapp revision show --name "$app" --resource-group "$group" --revision "$revision" \
+              --query "[properties.healthState, properties.trafficWeight, properties.template.containers[0].image]" -o tsv 2>/dev/null | tr '\n' ' ') || true
             set -- $state
-            if [ "${1:-}" = "Healthy" ] && [ "${2:-}" = "100" ]; then echo "Serving $revision"; exit 0; fi
+            if [ "${1:-}" = "Healthy" ] && [ "${2:-}" = "100" ] && [ "${3:-}" = "${{ needs.build.outputs.digest_image }}" ]; then
+              echo "Serving $revision"; exit 0
+            fi
             sleep 10
           done
-          echo "Revision $revision did not take traffic within 5 minutes (last state: ${state:-unknown})" >&2
+          echo "The new image did not take traffic within 5 minutes (last state: ${state:-unknown})" >&2
           exit 1
       - name: Health check
         if: vars.AZURE_CONTAINERAPP_URL != ''
